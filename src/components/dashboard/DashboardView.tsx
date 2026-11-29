@@ -18,12 +18,14 @@ import {
   Search,
   X,
   Factory,
+  Edit2,
 } from 'lucide-react';
 import { useInventory } from '../../context/InventoryContext';
 import { useAuth } from '../../context/AuthContext';
 import { NavView } from '../common/Navigation';
 import { StockMovement } from '../../types/inventory';
 import { MovementVoucherModal } from '../movements/MovementVoucherModal';
+import { StockMovementModal } from '../movements/StockMovementModal';
 import { isIncomingMovement, isOutgoingMovement } from '../../utils/arabicSearch';
 import { isSilentMovement } from '../../utils/stockRules';
 
@@ -43,6 +45,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const { stats, items, movements, units, categories, getItemStock } = useInventory();
   const { isAdmin } = useAuth();
   const [voucherMovement, setVoucherMovement] = useState<StockMovement | null>(null);
+  const [editingMovement, setEditingMovement] = useState<StockMovement | null>(null);
   const [movementFilter, setMovementFilter] = useState<'ALL' | 'IN' | 'OUT'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -602,17 +605,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         {m.notes || '-'}
                       </td>
 
-                      {/* Print Invoice Action Button */}
+                      {/* Print & Edit Invoice Action Buttons */}
                       <td className="py-3 px-4 text-center whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setVoucherMovement(m)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-2xs hover:shadow-xs"
-                          title="عرض وطباعة الفاتورة والسند (PDF)"
-                        >
-                          <Printer className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>طباعة الفاتورة</span>
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => setEditingMovement(m)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-2xs"
+                              title="تعديل الكمية أو بيانات السند وتحديث الرصيد"
+                            >
+                              <Edit2 className="w-3.5 h-3.5 text-amber-600" />
+                              <span>تعديل</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setVoucherMovement(m)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-2xs hover:shadow-xs"
+                            title="عرض وطباعة الفاتورة والسند (PDF)"
+                          >
+                            <Printer className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>طباعة الفاتورة</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -646,6 +662,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             ) || null
           }
           currentStock={getItemStock(voucherMovement.itemId)}
+        />
+      )}
+      {/* Edit Movement / Supply Voucher Modal (Admin Only) */}
+      {isAdmin && editingMovement && (
+        <StockMovementModal
+          isOpen={Boolean(editingMovement)}
+          onClose={() => setEditingMovement(null)}
+          editingMovement={editingMovement}
         />
       )}
     </div>

@@ -38,6 +38,7 @@ import { StockMovement, Item } from '../../types/inventory';
 import { playNotificationSound } from '../../services/sound';
 import { AnalyticsCharts } from './AnalyticsCharts';
 import { isIncomingMovement, isOutgoingMovement } from '../../utils/arabicSearch';
+import { resolveMovementItemDetails, findItemInList } from '../../utils/productionHelpers';
 import { isSilentMovement } from '../../utils/stockRules';
 
 import { NavView } from '../common/Navigation';
@@ -804,17 +805,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const productionReportMovements = useMemo(() => {
     return currentMovements.filter((m) => {
       if (!m) return false;
-      const item = items.find((i) => i.id === m.itemId);
+      const item = findItemInList(items, m.itemId, m.itemCode, m.itemName);
       return (
         m.type === 'MFG_OUT' ||
         m.type === 'MFG_IN' ||
+        m.type === 'PRODUCTION_RECEIPT' ||
+        m.type === 'PRODUCTION_DISPATCH' ||
+        m.type === 'PRODUCTION_RETURN' ||
         (m.type as string) === 'خروج للمصنع' ||
         (m.type as string) === 'وارد من المصنع' ||
         (m.referenceNumber &&
-          (m.referenceNumber.startsWith('MFG-OUT-') || m.referenceNumber.startsWith('MFG-IN-'))) ||
+          (m.referenceNumber.startsWith('MFG-') || m.referenceNumber.startsWith('PRD-') || m.referenceNumber.startsWith('MFG_'))) ||
         (m.destinationType as string) === 'PRODUCTION' ||
         (m.destinationType as string) === 'FACTORY' ||
-        (m.type === 'IN' && (item?.isProductionItem || (m.destinationType as string) === 'PRODUCTION'))
+        Boolean(item?.isProductionItem && (m.type === 'IN' || m.type === 'OUT'))
       );
     });
   }, [currentMovements, items]);
@@ -3178,20 +3182,39 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 onClick={() => {
-                  const headers = ['رقم السند', 'التاريخ والوقت', 'نوع الحركة', 'الصنف', 'الكمية والوحدة', 'الملاحظات'];
+                  const headers = [
+                    'رقم السند المرجعي',
+                    'التاريخ والوقت',
+                    'نوع العملية (ما دخل وما خرج)',
+                    'اسم وبيان الصنف',
+                    'رمز الصنف (SKU)',
+                    'القسم / التصنيف',
+                    'الكمية المسجلة',
+                    'الوحدة',
+                    'المعادل بالأساسية',
+                    'سعر التكلفة للوحدة (ر.س)',
+                    'القيمة الإجمالية (ر.س)',
+                    'البيان والملاحظات',
+                  ];
                   const rows = productionReportMovements.map((m) => {
-                    const item = items.find((i) => i.id === m.itemId);
-                    const unit = units.find((u) => u.id === m.unitId);
+                    const details = resolveMovementItemDetails(m, items, units, categories);
+
                     return [
                       m.referenceNumber || `PROD-${m.id.substring(0, 6)}`,
                       new Date(m.date).toLocaleString('ar-SA'),
-                      m.type,
-                      item?.name || 'صنف',
-                      `${m.quantity} ${unit?.name || 'وحدة'}`,
+                      details.typeLabel,
+                      details.itemName,
+                      details.itemCode,
+                      details.categoryName,
+                      details.rawQty,
+                      details.unitName,
+                      `${details.baseQty} ${details.baseUnitName}`,
+                      details.unitCost > 0 ? details.unitCost.toFixed(2) : '0.00',
+                      details.totalCost > 0 ? details.totalCost.toFixed(2) : '0.00',
                       m.notes || '-',
                     ];
                   });
-                  handleExportSectionCSV('تقرير_الإنتاج_والتصنيع', headers, rows);
+                  handleExportSectionCSV('تقرير_الإنتاج_والتصنيع_ما_دخل_وخرج', headers, rows);
                 }}
                 disabled={productionReportMovements.length === 0}
                 className={`flex items-center gap-1.5 px-3.5 py-2 border rounded-xl text-xs font-bold transition-all cursor-pointer ${
@@ -3203,7 +3226,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </button>
 
               <button
-                onClick={() => handleOpenSectionReport(['production'], 'تقرير أوامر حركات الإنتاج والتصنيع')}
+                onClick={() => handleOpenSectionReport(['production'], 'تقرير حركات الإنتاج والتصنيع (ما دخل وما خرج)', { factoryMovements: productionReportMovements, customData: productionReportMovements })}
                 disabled={productionReportMovements.length === 0}
                 className={`flex items-center gap-1.5 px-3.5 py-2 border rounded-xl text-xs font-bold transition-all cursor-pointer ${
                   productionReportMovements.length > 0 ? 'border-slate-200 hover:bg-slate-50 text-slate-700 shadow-2xs' : 'border-slate-100 bg-slate-100 text-slate-400 cursor-not-allowed'
@@ -3214,7 +3237,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </button>
 
               <button
-                onClick={() => handleOpenSectionReport(['production'], 'تقرير أوامر حركات الإنتاج والتصنيع')}
+                onClick={() => handleOpenSectionReport(['production'], 'تقرير حركات الإنتاج والتصنيع (ما دخل وما خرج)', { factoryMovements: productionReportMovements, customData: productionReportMovements })}
                 disabled={productionReportMovements.length === 0}
                 className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-xs ${
                   productionReportMovements.length > 0
@@ -3233,10 +3256,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <div>
               <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
                 <Factory className="w-4 h-4 text-indigo-600" />
-                <span>تقرير حركات الإنتاج والتصنيع (الوارد والصادر)</span>
+                <span>تقرير حركات الإنتاج والتصنيع (ما دخل وما خرج)</span>
               </h4>
               <p className="text-xs text-slate-500 mt-0.5">
-                موضحًا ما دخل وما خرج للمصنع والإنتاج مع التاريخ والصنف والكمية اعتمادًا على الحركات الفعلية
+                كشف كامل ومفصل يوضح بدقة أسماء الأصناف، الرموز، ما دخل للمستودع وما خرج للمصنع، والكميات والأسعار المعتمدة
               </p>
             </div>
             <span className="text-xs font-mono font-bold text-indigo-800 bg-indigo-50 px-2.5 py-0.5 rounded-full border border-indigo-200">
@@ -3251,28 +3274,24 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-right text-xs">
-                <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
                   <tr>
-                    <th className="py-3 px-4">رقم السند / المرجع</th>
+                    <th className="py-3 px-4">رقم السند المرجعي</th>
                     <th className="py-3 px-4">التاريخ والوقت</th>
-                    <th className="py-3 px-4">نوع الحركة</th>
-                    <th className="py-3 px-4">الصنف</th>
-                    <th className="py-3 px-4 text-center">الكمية والوحدة</th>
+                    <th className="py-3 px-4">نوع العملية (ما دخل وما خرج)</th>
+                    <th className="py-3 px-4">اسم وبيان الصنف</th>
+                    <th className="py-3 px-4">الرمز (SKU)</th>
+                    <th className="py-3 px-4">القسم / التصنيف</th>
+                    <th className="py-3 px-4 text-center">الكمية المسجلة</th>
                     <th className="py-3 px-4 text-center">المعادل بالأساسية</th>
-                    <th className="py-3 px-4">الملاحظات</th>
+                    <th className="py-3 px-4 text-center">سعر التكلفة</th>
+                    <th className="py-3 px-4 text-center">القيمة الإجمالية</th>
+                    <th className="py-3 px-4">البيان والملاحظات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-800">
                   {productionReportMovements.map((m, idx) => {
-                    const item = items.find((i) => i.id === m.itemId);
-                    const unit = units.find((u) => u.id === m.unitId);
-                    const baseUnit = units.find((u) => u.id === item?.baseUnitId);
-                    const isOut =
-                      m.type === 'MFG_OUT' ||
-                      m.type === 'OUT' ||
-                      m.type === 'PRODUCTION_DISPATCH' ||
-                      (m.type as string) === 'خروج للمصنع' ||
-                      (m.referenceNumber && m.referenceNumber.startsWith('MFG-OUT-'));
+                    const details = resolveMovementItemDetails(m, items, units, categories);
 
                     return (
                       <tr key={m.id ? `${m.id}_${idx}` : idx} className="hover:bg-slate-50/80">
@@ -3280,7 +3299,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         <td className="py-3 px-4 font-mono font-bold text-slate-900">
                           <button
                             onClick={() => setVoucherMovement(m)}
-                            className="hover:underline text-indigo-700"
+                            className="hover:underline text-indigo-700 font-mono"
                           >
                             {m.referenceNumber || m.id}
                           </button>
@@ -3291,26 +3310,52 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         <td className="py-3 px-4 whitespace-nowrap">
                           <span
                             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-black ${
-                              isOut
+                              details.isOut
                                 ? 'bg-rose-100 text-rose-800 border border-rose-200'
                                 : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
                             }`}
                           >
-                            {isOut ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownLeft className="w-3.5 h-3.5" />}
-                            <span>{isOut ? 'خروج للمصنع' : 'وارد من المصنع / الإنتاج'}</span>
+                            {details.isOut ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownLeft className="w-3.5 h-3.5" />}
+                            <span>{details.typeLabel}</span>
                           </span>
                         </td>
                         <td className="py-3 px-4">
-                          <div className="font-bold text-slate-900">{item?.name || m.itemName || (m.notes && m.notes.length < 30 ? m.notes : 'صنف تصنيع')}</div>
-                          <div className="text-[10px] font-mono text-slate-400">{item?.code || m.itemCode || '-'}</div>
+                          <div className="font-black text-slate-900 text-sm">{details.itemName}</div>
+                          {m.notes && m.notes !== details.itemName && (
+                            <div className="text-[10px] text-slate-500 truncate max-w-xs mt-0.5">{m.notes}</div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap font-mono text-slate-600">
+                          {details.itemCode !== '-' ? (
+                            <span className="bg-slate-100 px-1.5 py-0.5 rounded text-[11px] border border-slate-200">{details.itemCode}</span>
+                          ) : (
+                            <span className="text-slate-300">-</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-slate-600">
+                          <span className="bg-indigo-50/60 text-indigo-800 px-2 py-0.5 rounded text-[11px] font-medium border border-indigo-100">
+                            {details.categoryName}
+                          </span>
                         </td>
                         <td className="py-3 px-4 text-center whitespace-nowrap font-mono font-black">
-                          <span className={isOut ? 'text-rose-700' : 'text-emerald-700'}>
-                            {isOut ? '-' : '+'}{m.quantity} {unit?.name || 'وحدة'}
+                          <span className={details.isOut ? 'text-rose-700' : 'text-emerald-700'}>
+                            {details.isOut ? '-' : '+'}{details.rawQty.toLocaleString('ar-SA')} {details.unitName}
                           </span>
                         </td>
                         <td className="py-3 px-4 text-center whitespace-nowrap font-mono font-bold text-slate-700">
-                          {m.baseQuantity} {baseUnit?.name || 'وحدة'}
+                          {details.baseQty.toLocaleString('ar-SA')} {details.baseUnitName}
+                        </td>
+                        <td className="py-3 px-4 text-center whitespace-nowrap font-mono font-bold text-slate-700">
+                          {details.unitCost > 0 ? `${details.unitCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` : '-'}
+                        </td>
+                        <td className="py-3 px-4 text-center whitespace-nowrap font-mono font-black text-slate-900">
+                          {details.totalCost > 0 ? (
+                            <span className={details.isOut ? 'text-rose-700' : 'text-emerald-700'}>
+                              {details.totalCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س
+                            </span>
+                          ) : (
+                            <span className="text-slate-300">-</span>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-slate-600 truncate max-w-xs">
                           {m.notes || '-'}

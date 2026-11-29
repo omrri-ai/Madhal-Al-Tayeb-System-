@@ -14,6 +14,7 @@ import {
   AlertCircle,
   Plus,
   FileText,
+  RotateCcw,
 } from 'lucide-react';
 import { useInventory } from '../../context/InventoryContext';
 import { useAuth } from '../../context/AuthContext';
@@ -30,6 +31,7 @@ import {
   computeReportDateRange,
   isRecordInDateRange,
 } from '../../utils/reportDateFilters';
+import { RevertAdjustmentsModal, isAdjustmentMovementRecord } from '../items/RevertAdjustmentsModal';
 
 
 interface MovementsViewProps {
@@ -90,6 +92,7 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
   const [isReportModalOpen, setIsReportModalOpen] = useState(false);
   const [reportInitialPeriod, setReportInitialPeriod] = useState<ReportPeriod>('today');
   const [reportTitle, setReportTitle] = useState('تقرير حركات اليوم');
+  const [isRevertAdjustmentsOpen, setIsRevertAdjustmentsOpen] = useState(false);
 
   const handleOpenReport = (selectedPeriod: ReportPeriod, customTitle: string) => {
     setReportInitialPeriod(selectedPeriod);
@@ -130,6 +133,13 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
   const todayCount = useMemo(
     () => visibleMovements.filter((m) => isRecordInDateRange(m.date, todayRange)).length,
     [visibleMovements, todayRange]
+  );
+  const todayAdjustmentsCount = useMemo(
+    () =>
+      movements.filter(
+        (m) => isAdjustmentMovementRecord(m) && isRecordInDateRange(m.date || m.createdAt, todayRange)
+      ).length,
+    [movements, todayRange]
   );
   const yesterdayCount = useMemo(
     () => visibleMovements.filter((m) => isRecordInDateRange(m.date, yesterdayRange)).length,
@@ -202,7 +212,13 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
       }
 
       // 5. Item & Branch filters
-      if (itemFilter !== 'ALL' && m.itemId !== itemFilter) return false;
+      if (itemFilter !== 'ALL') {
+        const filterItem = items.find((i) => i.id === itemFilter);
+        const matchesItem =
+          m.itemId === itemFilter ||
+          (Boolean(filterItem?.isComposite) && Boolean(m.notes && filterItem?.name && m.notes.includes(filterItem.name)));
+        if (!matchesItem) return false;
+      }
       if (branchFilter !== 'ALL' && m.branchId !== branchFilter) return false;
 
       return true;
@@ -302,6 +318,25 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
             />
           </div>
           <div className="flex items-center gap-2 flex-wrap">
+            {isAdmin && (
+              <button
+                onClick={() => setIsRevertAdjustmentsOpen(true)}
+                className={`flex items-center gap-1.5 px-3.5 py-2 border text-xs font-black rounded-xl transition-colors cursor-pointer ${
+                  todayAdjustmentsCount > 0
+                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-300'
+                    : 'border-slate-200 hover:bg-slate-50 text-slate-700'
+                }`}
+                title="مراجعة والتراجع عن التسويات الجردية واسترجاع الكميات الأصلية"
+              >
+                <RotateCcw className="w-4 h-4 text-rose-600" />
+                <span>تراجع عن التسويات</span>
+                {todayAdjustmentsCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-mono font-black">
+                    {todayAdjustmentsCount} اليوم
+                  </span>
+                )}
+              </button>
+            )}
             <button
               onClick={handleExportCSV}
               className="flex items-center gap-1.5 px-3.5 py-2 border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
@@ -632,8 +667,30 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
                       </td>
                       <td className="py-3.5 px-4 text-center" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-center gap-1">
+                          {isAdmin && isFirstIn && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (movementsGroup.length === 1) {
+                                  setEditingMovement(first);
+                                } else {
+                                  setExpandedVouchers((prev) => ({ ...prev, [refKey]: true }));
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 cursor-pointer rounded-lg text-xs font-bold transition-colors"
+                              title={
+                                movementsGroup.length === 1
+                                  ? 'تعديل كمية أو بيانات سند التوريد وتحديث المخزون فوراً'
+                                  : 'فتح أصناف سند التوريد لتعديل الكميات'
+                              }
+                            >
+                              <Edit2 className="w-3.5 h-3.5 text-amber-600" />
+                              <span>تعديل</span>
+                            </button>
+                          )}
                           {isAdmin && !isFirstIn && (
                             <button
+                              type="button"
                               onClick={() => setEditingDispatchVoucher(first.batchId || first.referenceNumber || first.id)}
                               className="p-1.5 text-slate-500 hover:text-amber-700 cursor-pointer rounded-lg hover:bg-amber-50 transition-colors"
                               title="تعديل السند المعتمد وإعادة احتساب المخزون"
@@ -642,6 +699,7 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
                             </button>
                           )}
                           <button 
+                            type="button"
                             onClick={() => setVoucherMovement(first)} 
                             className="p-1.5 text-slate-500 hover:text-emerald-700 cursor-pointer rounded-lg hover:bg-emerald-50 transition-colors"
                             title="معاينة وطباعة السند"
@@ -701,8 +759,37 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
                                     <span className="text-[11px] font-mono text-slate-400">({itmCode})</span>
                                   </div>
 
-                                  <div className="font-mono text-xs font-bold text-slate-800">
-                                    {qty} {untName}
+                                  <div className="flex items-center gap-2.5">
+                                    <div className="font-mono text-xs font-bold text-slate-800">
+                                      {qty.toLocaleString('ar-SA')} {untName}
+                                    </div>
+                                    {isAdmin && (
+                                      <div className="flex items-center gap-1 border-r border-slate-200 pr-2">
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setEditingMovement(m);
+                                          }}
+                                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-bold transition-colors cursor-pointer"
+                                          title="تعديل الكمية أو الوحدة لهذا الصنف"
+                                        >
+                                          <Edit className="w-3 h-3" />
+                                          <span>تعديل الكمية</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setDeleteTarget(m);
+                                          }}
+                                          className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                                          title="حذف هذه الحركة من السند"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
                               );
@@ -756,6 +843,41 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
           customData: filteredMovements,
         }}
       />
+
+      {/* Edit Single Movement / Supply Voucher Item Modal (Admin Only) */}
+      {isAdmin && editingMovement && (
+        <StockMovementModal
+          isOpen={Boolean(editingMovement)}
+          onClose={() => setEditingMovement(null)}
+          editingMovement={editingMovement}
+        />
+      )}
+
+      {/* Delete Movement Confirmation Dialog (Admin Only) */}
+      {isAdmin && (
+        <ConfirmDialog
+          isOpen={Boolean(deleteTarget)}
+          title="تأكيد حذف الحركة المخزنية"
+          message={
+            deleteTarget
+              ? `هل أنت متأكد من حذف حركة "${items.find((i) => i.id === deleteTarget.itemId)?.name || deleteTarget.itemName || 'الصنف'}" بكمية (${deleteTarget.quantity})؟ سيتم إعادة احتساب الرصيد فوراً.`
+              : ''
+          }
+          isDestructive={true}
+          confirmLabel="تأكيد الحذف وتحديث الرصيد"
+          onConfirm={handleConfirmDelete}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
+
+      {/* Revert Inventory Adjustments Modal (Admin Only) */}
+      {isAdmin && (
+        <RevertAdjustmentsModal
+          isOpen={isRevertAdjustmentsOpen}
+          onClose={() => setIsRevertAdjustmentsOpen(false)}
+          defaultPeriod={todayAdjustmentsCount > 0 ? 'today' : 'all'}
+        />
+      )}
     </div>
   );
 };

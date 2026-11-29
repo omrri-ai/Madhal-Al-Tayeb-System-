@@ -25,6 +25,7 @@ import { FactoryVoucherModal } from './FactoryVoucherModal';
 import { deduplicateById } from '../../utils/arabicSearch';
 import { UniversalReportModal } from '../reports/UniversalReportModal';
 import { computeReportDateRange, isRecordInDateRange } from '../../utils/reportDateFilters';
+import { resolveMovementItemDetails, findItemInList } from '../../utils/productionHelpers';
 
 interface ProductionViewProps {
   onOpenAddItem?: () => void;
@@ -53,7 +54,7 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
   const factoryMovements = useMemo(() => {
     const list = movements.filter((m) => {
       if (!m) return false;
-      const item = items.find((i) => i.id === m.itemId);
+      const item = findItemInList(items, m.itemId, m.itemCode, m.itemName);
       return (
         m.type === 'MFG_OUT' ||
         m.type === 'MFG_IN' ||
@@ -64,7 +65,7 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
         (m.type as string) === 'وارد من المصنع' ||
         Boolean(
           m.referenceNumber &&
-            (m.referenceNumber.startsWith('MFG-') || m.referenceNumber.startsWith('PRD-'))
+            (m.referenceNumber.startsWith('MFG-') || m.referenceNumber.startsWith('PRD-') || m.referenceNumber.startsWith('MFG_'))
         ) ||
         m.destinationType === 'PRODUCTION' ||
         m.destinationType === 'FACTORY' ||
@@ -95,40 +96,24 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
     );
 
     return factoryMovements.filter((m) => {
-      const item = items.find((i) => i.id === m.itemId);
+      const details = resolveMovementItemDetails(m, items, units, categories);
       const q = searchQuery.toLowerCase().trim();
 
-      // Search matching (item name, SKU code, reference voucher number, notes)
+      // Search matching (item name, SKU code, category, reference voucher number, notes, movement type)
       const matchesSearch =
         !q ||
-        (item?.name || '').toLowerCase().includes(q) ||
-        (item?.code || '').toLowerCase().includes(q) ||
+        details.itemName.toLowerCase().includes(q) ||
+        details.itemCode.toLowerCase().includes(q) ||
+        details.categoryName.toLowerCase().includes(q) ||
+        details.typeLabel.toLowerCase().includes(q) ||
         (m.referenceNumber || '').toLowerCase().includes(q) ||
         (m.notes || '').toLowerCase().includes(q);
 
-      // Type filter matching
-      const isOutMovement = Boolean(
-        m.type === 'MFG_OUT' ||
-        m.type === 'OUT' ||
-        m.type === 'PRODUCTION_DISPATCH' ||
-        (m.type as string) === 'خروج للمصنع' ||
-        (m.referenceNumber && m.referenceNumber.startsWith('MFG-OUT-'))
-      );
-
-      const isInMovement = Boolean(
-        m.type === 'MFG_IN' ||
-        m.type === 'IN' ||
-        m.type === 'PRODUCTION_RECEIPT' ||
-        m.type === 'PRODUCTION_RETURN' ||
-        (m.type as string) === 'وارد من المصنع' ||
-        (m.referenceNumber && m.referenceNumber.startsWith('MFG-IN-'))
-      );
-
       let matchesType = true;
       if (typeFilter === 'MFG_OUT') {
-        matchesType = isOutMovement;
+        matchesType = details.isOut;
       } else if (typeFilter === 'MFG_IN') {
-        matchesType = isInMovement;
+        matchesType = !details.isOut;
       }
 
       // Period filter matching using exact Riyadh boundary check
@@ -136,29 +121,28 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
 
       return matchesSearch && matchesType && matchesPeriod;
     });
-  }, [factoryMovements, items, searchQuery, typeFilter, periodFilter, customStartDate, customEndDate]);
+  }, [factoryMovements, items, units, categories, searchQuery, typeFilter, periodFilter, customStartDate, customEndDate]);
 
-  // Statistics calculation for factory operations
+  // Statistics calculation for factory operations (what entered and what left)
   const stats = useMemo(() => {
     let outCount = 0;
     let inCount = 0;
     let totalOutBase = 0;
     let totalInBase = 0;
+    let totalOutValue = 0;
+    let totalInValue = 0;
 
     for (const m of factoryMovements) {
-      const isOut =
-        m.type === 'MFG_OUT' ||
-        m.type === 'OUT' ||
-        m.type === 'PRODUCTION_DISPATCH' ||
-        (m.type as string) === 'خروج للمصنع' ||
-        (m.referenceNumber && m.referenceNumber.startsWith('MFG-OUT-'));
+      const details = resolveMovementItemDetails(m, items, units, categories);
 
-      if (isOut) {
+      if (details.isOut) {
         outCount++;
-        totalOutBase += m.baseQuantity || 0;
+        totalOutBase += details.baseQty;
+        totalOutValue += details.totalCost;
       } else {
         inCount++;
-        totalInBase += m.baseQuantity || 0;
+        totalInBase += details.baseQty;
+        totalInValue += details.totalCost;
       }
     }
 
@@ -168,60 +152,60 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
       inCount,
       totalOutBase: Math.round(totalOutBase * 1000) / 1000,
       totalInBase: Math.round(totalInBase * 1000) / 1000,
+      totalOutValue: Math.round(totalOutValue * 100) / 100,
+      totalInValue: Math.round(totalInValue * 100) / 100,
+      totalValue: Math.round((totalOutValue + totalInValue) * 100) / 100,
     };
-  }, [factoryMovements]);
+  }, [factoryMovements, items, units, categories]);
 
-  // Export to CSV
+  // Export to CSV with accurate item names, SKUs, and categories
   const handleExportCSV = () => {
     if (filteredMovements.length === 0) return;
 
     const headers = [
-      'رقم السند',
+      'رقم السند المرجعي',
       'التاريخ والوقت',
-      'نوع الحركة',
-      'رمز الصنف',
-      'اسم الصنف',
+      'نوع العملية (ما دخل وما خرج)',
+      'اسم وبيان الصنف',
+      'رمز الصنف (SKU)',
+      'القسم / التصنيف',
       'الكمية المسجلة',
       'الوحدة',
       'المعادل بالوحدة الأساسية',
-      'الملاحظات',
+      'سعر التكلفة للوحدة (ر.س)',
+      'القيمة الإجمالية (ر.س)',
+      'البيان والملاحظات',
     ];
 
     const rows = filteredMovements.map((m) => {
-      const item = items.find((i) => i.id === m.itemId);
-      const unit = units.find((u) => u.id === m.unitId);
-      const baseUnit = units.find((u) => u.id === item?.baseUnitId);
-
-      const isOut =
-        m.type === 'MFG_OUT' ||
-        m.type === 'OUT' ||
-        m.type === 'PRODUCTION_DISPATCH' ||
-        (m.type as string) === 'خروج للمصنع' ||
-        (m.referenceNumber && m.referenceNumber.startsWith('MFG-OUT-'));
+      const details = resolveMovementItemDetails(m, items, units, categories);
 
       return [
         m.referenceNumber || m.id,
         new Date(m.date).toLocaleString('ar-SA'),
-        isOut ? 'خروج للمصنع' : 'وارد من المصنع',
-        item?.code || '',
-        item?.name || '',
-        m.quantity,
-        unit?.name || '',
-        `${m.baseQuantity} ${baseUnit?.name || ''}`,
+        details.typeLabel,
+        details.itemName,
+        details.itemCode,
+        details.categoryName,
+        details.rawQty,
+        details.unitName,
+        `${details.baseQty} ${details.baseUnitName}`,
+        details.unitCost > 0 ? details.unitCost.toFixed(2) : '0.00',
+        details.totalCost > 0 ? details.totalCost.toFixed(2) : '0.00',
         m.notes || '',
       ];
     });
 
     const csvContent =
       'data:text/csv;charset=utf-8,\uFEFF' +
-      [headers.join(','), ...rows.map((row) => row.map((val) => `"${val}"`).join(','))].join('\n');
+      [headers.join(','), ...rows.map((row) => row.map((val) => `"${String(val).replace(/"/g, '""')}"`).join(','))].join('\n');
 
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
     link.setAttribute(
       'download',
-      `سجل_عمليات_المصنع_${new Date().toISOString().split('T')[0]}.csv`
+      `كشف_حركات_الإنتاج_ما_دخل_وخرج_${new Date().toISOString().split('T')[0]}.csv`
     );
     document.body.appendChild(link);
     link.click();
@@ -245,7 +229,7 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
         </div>
 
         {/* Quick Stats in Banner */}
-        <div className="flex items-center gap-3 bg-white/5 backdrop-blur-md px-4 py-2.5 rounded-2xl border border-white/10 self-stretch sm:self-auto justify-around">
+        <div className="flex items-center gap-3 bg-white/5 backdrop-blur-md px-4 py-2.5 rounded-2xl border border-white/10 self-stretch sm:self-auto justify-around flex-wrap">
           <div className="text-center px-2">
             <div className="text-[10px] text-slate-400 font-bold">إجمالي العمليات</div>
             <div className="font-mono text-base font-black text-white">{stats.totalCount}</div>
@@ -259,6 +243,13 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
           <div className="text-center px-2">
             <div className="text-[10px] text-emerald-300 font-bold">وارد من المصنع</div>
             <div className="font-mono text-base font-black text-emerald-400">{stats.inCount}</div>
+          </div>
+          <div className="w-px h-8 bg-white/10" />
+          <div className="text-center px-2">
+            <div className="text-[10px] text-amber-300 font-bold">القيمة التقديرية</div>
+            <div className="font-mono text-base font-black text-amber-300">
+              {stats.totalValue.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س
+            </div>
           </div>
         </div>
       </div>
@@ -413,10 +404,11 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
             <button
               onClick={() => setIsReportModalOpen(true)}
               disabled={filteredMovements.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-bold transition shadow-2xs disabled:opacity-50 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              title="معاينة وطباعة تقرير الإنتاج والتصنيع الرسمي مع الكميات والأسعار"
             >
-              <FileText className="w-3.5 h-3.5 text-rose-600" />
-              <span>تصدير PDF</span>
+              <FileText className="w-3.5 h-3.5 text-rose-400" />
+              <span>معاينة وطباعة التقرير (PDF)</span>
             </button>
           </div>
         </div>
@@ -478,31 +470,25 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
             {/* Desktop Table View */}
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-right text-xs">
-                <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
                   <tr>
-                    <th className="p-3.5 pr-5">رقم السند</th>
+                    <th className="p-3.5 pr-5">رقم السند المرجعي</th>
                     <th className="p-3.5">التاريخ والوقت</th>
-                    <th className="p-3.5">نوع الحركة</th>
-                    <th className="p-3.5">الصنف</th>
-                    <th className="p-3.5 text-center">الكمية</th>
+                    <th className="p-3.5">نوع العملية (ما دخل وما خرج)</th>
+                    <th className="p-3.5">اسم وبيان الصنف</th>
+                    <th className="p-3.5">الرمز (SKU)</th>
+                    <th className="p-3.5">القسم / التصنيف</th>
+                    <th className="p-3.5 text-center">الكمية المسجلة</th>
                     <th className="p-3.5 text-center">المعادل بالأساسية</th>
-                    <th className="p-3.5">الملاحظة</th>
+                    <th className="p-3.5 text-center">سعر التكلفة</th>
+                    <th className="p-3.5 text-center">القيمة الإجمالية</th>
+                    <th className="p-3.5">البيان والملاحظة</th>
                     <th className="p-3.5 pl-5 text-center">إجراءات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredMovements.map((m, idx) => {
-                    const item = items.find((i) => i.id === m.itemId);
-                    const unit = units.find((u) => u.id === m.unitId);
-                    const baseUnit = units.find((u) => u.id === item?.baseUnitId);
-                    const category = categories.find((c) => c.id === item?.categoryId);
-
-                    const isOut =
-                      m.type === 'MFG_OUT' ||
-                      m.type === 'OUT' ||
-                      m.type === 'PRODUCTION_DISPATCH' ||
-                      (m.type as string) === 'خروج للمصنع' ||
-                      (m.referenceNumber && m.referenceNumber.startsWith('MFG-OUT-'));
+                    const details = resolveMovementItemDetails(m, items, units, categories);
 
                     return (
                       <tr key={m.id ? `${m.id}_${idx}` : idx} className="hover:bg-slate-50/70 transition">
@@ -533,44 +519,79 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
                         <td className="p-3.5 whitespace-nowrap">
                           <span
                             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-black ${
-                              isOut
+                              details.isOut
                                 ? 'bg-rose-100 text-rose-800 border border-rose-200'
                                 : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
                             }`}
                           >
-                            {isOut ? (
+                            {details.isOut ? (
                               <ArrowUpRight className="w-3.5 h-3.5" />
                             ) : (
                               <ArrowDownLeft className="w-3.5 h-3.5" />
                             )}
-                            <span>{isOut ? 'خروج للمصنع' : 'وارد من المصنع'}</span>
+                            <span>{details.typeLabel}</span>
                           </span>
                         </td>
 
-                        {/* Item */}
+                        {/* Item Name */}
                         <td className="p-3.5">
-                          <div className="font-black text-slate-900">{item?.name || 'صنف غير معروف'}</div>
-                          <div className="flex items-center gap-2 mt-0.5 text-[10px] text-slate-500">
-                            <span className="font-mono bg-slate-100 px-1 rounded">{item?.code || '-'}</span>
-                            {category && <span>• {category.name}</span>}
-                          </div>
+                          <div className="font-black text-slate-900 text-sm">{details.itemName}</div>
+                          {m.notes && m.notes !== details.itemName && (
+                            <div className="text-[10px] text-slate-500 truncate max-w-xs mt-0.5">{m.notes}</div>
+                          )}
+                        </td>
+
+                        {/* Item Code (SKU) */}
+                        <td className="p-3.5 whitespace-nowrap font-mono text-slate-600 font-bold">
+                          {details.itemCode !== '-' ? (
+                            <span className="bg-slate-100 px-1.5 py-0.5 rounded text-[11px] border border-slate-200">{details.itemCode}</span>
+                          ) : (
+                            <span className="text-slate-300">-</span>
+                          )}
+                        </td>
+
+                        {/* Category */}
+                        <td className="p-3.5 whitespace-nowrap text-slate-600">
+                          <span className="bg-indigo-50/60 text-indigo-800 px-2 py-0.5 rounded text-[11px] font-medium border border-indigo-100">
+                            {details.categoryName}
+                          </span>
                         </td>
 
                         {/* Quantity */}
                         <td className="p-3.5 text-center whitespace-nowrap">
                           <span
                             className={`font-black font-mono text-sm ${
-                              isOut ? 'text-rose-700' : 'text-emerald-700'
+                              details.isOut ? 'text-rose-700' : 'text-emerald-700'
                             }`}
                           >
-                            {isOut ? '-' : '+'}
-                            {m.quantity} {unit?.name || 'وحدة'}
+                            {details.isOut ? '-' : '+'}
+                            {details.rawQty.toLocaleString('ar-SA')} {details.unitName}
                           </span>
                         </td>
 
                         {/* Base Equivalent */}
                         <td className="p-3.5 text-center whitespace-nowrap font-mono font-bold text-slate-700">
-                          {m.baseQuantity} {baseUnit?.name || 'وحدة'}
+                          {details.baseQty.toLocaleString('ar-SA')} {details.baseUnitName}
+                        </td>
+
+                        {/* Unit Cost / Price */}
+                        <td className="p-3.5 text-center whitespace-nowrap font-mono font-bold text-slate-700">
+                          {details.unitCost > 0 ? (
+                            <span>{details.unitCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س</span>
+                          ) : (
+                            <span className="text-slate-300">-</span>
+                          )}
+                        </td>
+
+                        {/* Total Cost / Value */}
+                        <td className="p-3.5 text-center whitespace-nowrap font-mono font-black text-slate-900">
+                          {details.totalCost > 0 ? (
+                            <span className={details.isOut ? 'text-rose-700' : 'text-emerald-700'}>
+                              {details.totalCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س
+                            </span>
+                          ) : (
+                            <span className="text-slate-300">-</span>
+                          )}
                         </td>
 
                         {/* Notes */}
@@ -582,7 +603,7 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
                         <td className="p-3.5 pl-5 text-center whitespace-nowrap">
                           <button
                             onClick={() => setVoucherMovement(m)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition shadow-2xs"
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition shadow-2xs cursor-pointer"
                             title="طباعة السند الرسمي"
                           >
                             <Printer className="w-3.5 h-3.5 text-slate-600" />
@@ -599,16 +620,7 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
             {/* Mobile Cards View */}
             <div className="md:hidden divide-y divide-slate-100">
               {filteredMovements.map((m, idx) => {
-                const item = items.find((i) => i.id === m.itemId);
-                const unit = units.find((u) => u.id === m.unitId);
-                const baseUnit = units.find((u) => u.id === item?.baseUnitId);
-
-                const isOut =
-                  m.type === 'MFG_OUT' ||
-                  m.type === 'OUT' ||
-                  m.type === 'PRODUCTION_DISPATCH' ||
-                  (m.type as string) === 'خروج للمصنع' ||
-                  (m.referenceNumber && m.referenceNumber.startsWith('MFG-OUT-'));
+                const details = resolveMovementItemDetails(m, items, units, categories);
 
                 return (
                   <div key={m.id ? `${m.id}_card_${idx}` : idx} className="p-4 space-y-3">
@@ -616,15 +628,15 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
                     <div className="flex items-center justify-between">
                       <span
                         className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-black ${
-                          isOut ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'
+                          details.isOut ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'
                         }`}
                       >
-                        {isOut ? (
+                        {details.isOut ? (
                           <ArrowUpRight className="w-3.5 h-3.5" />
                         ) : (
                           <ArrowDownLeft className="w-3.5 h-3.5" />
                         )}
-                        <span>{isOut ? 'خروج للمصنع' : 'وارد من المصنع'}</span>
+                        <span>{details.typeLabel}</span>
                       </span>
 
                       <span className="font-mono text-xs font-bold text-slate-700">
@@ -633,8 +645,11 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
                     </div>
 
                     <div>
-                      <div className="text-sm font-black text-slate-900">{item?.name || 'صنف'}</div>
-                      <div className="text-xs text-slate-500 font-mono mt-0.5">{item?.code}</div>
+                      <div className="text-sm font-black text-slate-900">{details.itemName}</div>
+                      <div className="flex items-center gap-2 mt-0.5 text-xs text-slate-500 font-mono">
+                        {details.itemCode !== '-' && <span>{details.itemCode}</span>}
+                        <span>• {details.categoryName}</span>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-2 p-2.5 bg-slate-50 rounded-xl text-xs">
@@ -642,17 +657,29 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
                         <div className="text-[10px] text-slate-400">الكمية المسجلة</div>
                         <div
                           className={`font-mono font-black ${
-                            isOut ? 'text-rose-700' : 'text-emerald-700'
+                            details.isOut ? 'text-rose-700' : 'text-emerald-700'
                           }`}
                         >
-                          {isOut ? '-' : '+'}
-                          {m.quantity} {unit?.name || 'وحدة'}
+                          {details.isOut ? '-' : '+'}
+                          {details.rawQty.toLocaleString('ar-SA')} {details.unitName}
                         </div>
                       </div>
                       <div>
                         <div className="text-[10px] text-slate-400">المعادل بالأساسية</div>
                         <div className="font-mono font-bold text-slate-800">
-                          {m.baseQuantity} {baseUnit?.name || 'وحدة'}
+                          {details.baseQty.toLocaleString('ar-SA')} {details.baseUnitName}
+                        </div>
+                      </div>
+                      <div className="pt-1 border-t border-slate-200">
+                        <div className="text-[10px] text-slate-400">سعر التكلفة</div>
+                        <div className="font-mono font-bold text-slate-700">
+                          {details.unitCost > 0 ? `${details.unitCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` : '-'}
+                        </div>
+                      </div>
+                      <div className="pt-1 border-t border-slate-200">
+                        <div className="text-[10px] text-slate-400">القيمة الإجمالية</div>
+                        <div className={`font-mono font-black ${details.isOut ? 'text-rose-700' : 'text-emerald-700'}`}>
+                          {details.totalCost > 0 ? `${details.totalCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` : '-'}
                         </div>
                       </div>
                     </div>
@@ -670,7 +697,7 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
                       </span>
                       <button
                         onClick={() => setVoucherMovement(m)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-bold transition shadow-2xs"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-bold transition shadow-2xs cursor-pointer"
                       >
                         <Printer className="w-3.5 h-3.5" />
                         <span>طباعة السند</span>
@@ -707,15 +734,30 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
       )}
 
       {/* Universal Report Modal for PDF Export & Print */}
+      {/* Universal Report Modal for PDF Export & Print */}
       <UniversalReportModal
         isOpen={isReportModalOpen}
         onClose={() => setIsReportModalOpen(false)}
         initialSections={['production']}
         reportTitle="تقرير حركات الإنتاج والتصنيع (حسب التاريخ والفلاتر المحددة)"
-        initialPeriod={periodFilter === 'TODAY' ? 'today' : periodFilter === 'WEEK' ? 'this_week' : periodFilter === 'MONTH' ? 'this_month' : periodFilter === 'CUSTOM' ? 'custom' : 'all'}
+        initialPeriod={
+          periodFilter === 'TODAY'
+            ? 'today'
+            : periodFilter === 'WEEK'
+            ? 'this_week'
+            : periodFilter === 'LAST_WEEK'
+            ? 'last_week'
+            : periodFilter === 'MONTH'
+            ? 'this_month'
+            : periodFilter === 'LAST_MONTH'
+            ? 'last_month'
+            : periodFilter === 'CUSTOM'
+            ? 'custom'
+            : 'all'
+        }
         customStartDate={customStartDate}
         customEndDate={customEndDate}
-        extraParams={{ customData: filteredMovements }}
+        extraParams={{ factoryMovements: filteredMovements, customData: filteredMovements }}
       />
     </div>
   );

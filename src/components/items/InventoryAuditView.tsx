@@ -27,6 +27,8 @@ import { Item, StockMovement, ItemStockSummary } from '../../types/inventory';
 import { playNotificationSound } from '../../services/sound';
 import { isIncomingMovement, isOutgoingMovement } from '../../utils/arabicSearch';
 import { signedBaseQty, isSilentMovement } from '../../utils/stockRules';
+import { computeReportDateRange, isRecordInDateRange } from '../../utils/reportDateFilters';
+import { RevertAdjustmentsModal, isAdjustmentMovementRecord } from './RevertAdjustmentsModal';
 
 interface InventoryAuditViewProps {
   onBackToItems?: () => void;
@@ -114,6 +116,19 @@ export const InventoryAuditView: React.FC<InventoryAuditViewProps> = ({
 
   // Print Preview Modal
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
+  // Revert Adjustments Modal (Admin only)
+  const [isRevertModalOpen, setIsRevertModalOpen] = useState(false);
+
+  const todayAdjustmentsCount = useMemo(() => {
+    const todayRange = computeReportDateRange('today');
+    return movements.filter(
+      (m) => isAdjustmentMovementRecord(m) && isRecordInDateRange(m.date || m.createdAt, todayRange)
+    ).length;
+  }, [movements]);
+
+  const totalAdjustmentsCount = useMemo(() => {
+    return movements.filter((m) => isAdjustmentMovementRecord(m)).length;
+  }, [movements]);
 
   // Auto-open inspected item if initialInspectedItemId is provided
   React.useEffect(() => {
@@ -361,7 +376,27 @@ export const InventoryAuditView: React.FC<InventoryAuditViewProps> = ({
           </div>
 
           {/* Action Buttons */}
-          <div className="flex items-center gap-2 w-full sm:w-auto">
+          <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
+            {isAdmin && (
+              <button
+                onClick={() => setIsRevertModalOpen(true)}
+                className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-black transition-all cursor-pointer shadow-2xs border ${
+                  todayAdjustmentsCount > 0
+                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-300'
+                    : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
+                }`}
+                title="مراجعة والتراجع عن التسويات الجردية واسترجاع الكميات الأصلية"
+              >
+                <RotateCcw className="w-4 h-4 text-rose-600" />
+                <span>التراجع عن التسويات</span>
+                {todayAdjustmentsCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-mono font-black">
+                    {todayAdjustmentsCount} اليوم
+                  </span>
+                )}
+              </button>
+            )}
+
             <button
               onClick={handleExportCSV}
               className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3.5 py-2.5 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-2xs"
@@ -379,6 +414,32 @@ export const InventoryAuditView: React.FC<InventoryAuditViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Today's Adjustments Quick Revert Banner (Admin Only) */}
+        {isAdmin && todayAdjustmentsCount > 0 && (
+          <div className="mt-4 p-3.5 rounded-2xl bg-rose-50/90 border border-rose-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                <RotateCcw className="w-4 h-4" />
+              </div>
+              <div className="text-xs">
+                <span className="font-black text-rose-950 block">
+                  يوجد ({todayAdjustmentsCount}) تسوية جردية مسجلة اليوم بتوقيت الرياض
+                </span>
+                <span className="text-rose-700 font-medium">
+                  يمكنك مراجعة التسويات (العادية والصامتة) والتراجع عنها لاسترجاع الكميات الأصلية فوراً بضغطة زر.
+                </span>
+              </div>
+            </div>
+            <button
+              onClick={() => setIsRevertModalOpen(true)}
+              className="w-full sm:w-auto px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black transition-colors shadow-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>مراجعة والتراجع عن تسويات اليوم</span>
+            </button>
+          </div>
+        )}
 
         {/* Top Summary Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 mt-5 pt-5 border-t border-slate-100">
@@ -1268,6 +1329,15 @@ export const InventoryAuditView: React.FC<InventoryAuditViewProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {/* REVERT INVENTORY ADJUSTMENTS MODAL (ADMIN ONLY) */}
+      {isAdmin && (
+        <RevertAdjustmentsModal
+          isOpen={isRevertModalOpen}
+          onClose={() => setIsRevertModalOpen(false)}
+          defaultPeriod={todayAdjustmentsCount > 0 ? 'today' : totalAdjustmentsCount > 0 ? 'all' : 'today'}
+        />
       )}
     </div>
   );

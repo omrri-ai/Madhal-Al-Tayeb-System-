@@ -2,6 +2,7 @@ import React from 'react';
 import { X, Printer, Download, CheckCircle2, Factory, Calendar, UserCheck, ShieldCheck } from 'lucide-react';
 import { ProductionOrder, Item, Unit } from '../../types/inventory';
 import { useInventory } from '../../context/InventoryContext';
+import { findItemInList } from '../../utils/productionHelpers';
 
 export type ProductionVoucherType = 'DISPATCH' | 'RECEIPT' | 'RETURN';
 
@@ -45,39 +46,55 @@ export const ProductionVoucherModal: React.FC<ProductionVoucherModalProps> = ({
     unitName: string;
     baseQuantity: number;
     baseUnitName: string;
+    unitPrice: number;
+    totalPrice: number;
     notes?: string;
   }[] = [];
 
   if (voucherType === 'RECEIPT') {
-    const targetItem = items.find((i) => i.id === voucherRecord.itemId);
+    const targetItem = findItemInList(items, voucherRecord.itemId, voucherRecord.itemCode, voucherRecord.itemName) || items.find((i) => i.id === voucherRecord.itemId);
     const unit = units.find((u) => u.id === voucherRecord.unitId);
     const baseUnit = units.find((u) => u.id === targetItem?.baseUnitId);
+    const qty = Number(voucherRecord.quantity) || 0;
+    const bQty = Number(voucherRecord.baseQuantity) || qty;
+    const uPrice = Number(targetItem?.costPrice ?? targetItem?.salePrice ?? 0);
+    const tPrice = Math.round(bQty * uPrice * 100) / 100;
+
     displayRows = [
       {
         index: 1,
-        itemName: targetItem?.name || 'المنتج الجاهز',
-        itemCode: targetItem?.code || '-',
-        quantity: voucherRecord.quantity,
+        itemName: targetItem?.name || voucherRecord.itemName || 'المنتج الجاهز',
+        itemCode: targetItem?.code || voucherRecord.itemCode || '-',
+        quantity: qty,
         unitName: unit?.name || 'وحدة',
-        baseQuantity: voucherRecord.baseQuantity,
+        baseQuantity: bQty,
         baseUnitName: baseUnit?.name || 'وحدة',
+        unitPrice: uPrice,
+        totalPrice: tPrice,
         notes: voucherRecord.notes || '',
       },
     ];
   } else {
     // DISPATCH or RETURN (array of items)
     displayRows = (voucherRecord.items || []).map((entry: any, idx: number) => {
-      const item = items.find((i) => i.id === entry.itemId);
+      const item = findItemInList(items, entry.itemId, entry.itemCode, entry.itemName) || items.find((i) => i.id === entry.itemId);
       const unit = units.find((u) => u.id === entry.unitId);
       const baseUnit = units.find((u) => u.id === item?.baseUnitId);
+      const qty = Number(entry.quantity) || 0;
+      const bQty = Number(entry.baseQuantity) || qty;
+      const uPrice = Number(item?.costPrice ?? item?.salePrice ?? 0);
+      const tPrice = Math.round(bQty * uPrice * 100) / 100;
+
       return {
         index: idx + 1,
         itemName: item?.name || 'صنف',
         itemCode: item?.code || '-',
-        quantity: entry.quantity,
+        quantity: qty,
         unitName: unit?.name || 'وحدة',
-        baseQuantity: entry.baseQuantity,
+        baseQuantity: bQty,
         baseUnitName: baseUnit?.name || 'وحدة',
+        unitPrice: uPrice,
+        totalPrice: tPrice,
         notes: entry.notes || '',
       };
     });
@@ -142,9 +159,11 @@ export const ProductionVoucherModal: React.FC<ProductionVoucherModalProps> = ({
       <tr>
         <th style="width: 30px; text-align: center;">م</th>
         <th>البيان والصنف</th>
-        <th style="width: 100px;">الرمز (SKU)</th>
-        <th style="width: 110px;">الكمية بالوحدة</th>
-        <th style="width: 130px;">المعادل بالوحدة الأساسية</th>
+        <th style="width: 90px;">الرمز (SKU)</th>
+        <th style="width: 100px;">الكمية بالوحدة</th>
+        <th style="width: 110px;">المعادل بالأساسية</th>
+        <th style="width: 90px; text-align: center;">سعر الوحدة</th>
+        <th style="width: 100px; text-align: center;">القيمة الإجمالية</th>
         <th>ملاحظات</th>
       </tr>
     </thead>
@@ -158,6 +177,8 @@ export const ProductionVoucherModal: React.FC<ProductionVoucherModalProps> = ({
           <td style="font-family: monospace;">${r.itemCode}</td>
           <td><strong>${r.quantity} ${r.unitName}</strong></td>
           <td>${r.baseQuantity} ${r.baseUnitName}</td>
+          <td style="text-align: center; font-family: monospace;">${r.unitPrice > 0 ? `${r.unitPrice.toFixed(2)} ر.س` : '-'}</td>
+          <td style="text-align: center; font-family: monospace; font-weight: bold;">${r.totalPrice > 0 ? `${r.totalPrice.toFixed(2)} ر.س` : '-'}</td>
           <td style="color: #64748b;">${r.notes || '-'}</td>
         </tr>
       `
@@ -168,6 +189,7 @@ export const ProductionVoucherModal: React.FC<ProductionVoucherModalProps> = ({
 
   <div class="summary-box">
     <div><strong>إجمالي بنود السند:</strong> ${displayRows.length} صنف</div>
+    <div><strong>إجمالي القيمة التقديرية:</strong> <span style="font-weight: 900;">${displayRows.reduce((a, b) => a + b.totalPrice, 0).toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س</span></div>
     <div><strong>أمين المستودع المعتمد:</strong> ${warehouseManagerName} (${warehouseManagerPhone})</div>
     ${voucherRecord.notes ? `<div style="grid-column: span 2;"><strong>ملاحظات عامة للسند:</strong> ${voucherRecord.notes}</div>` : ''}
   </div>
@@ -327,6 +349,8 @@ export const ProductionVoucherModal: React.FC<ProductionVoucherModalProps> = ({
                   <th className="py-2.5 px-3 w-28">الرمز (SKU)</th>
                   <th className="py-2.5 px-3 w-32">الكمية المسجلة</th>
                   <th className="py-2.5 px-3 w-36">المعادل بالأساسية</th>
+                  <th className="py-2.5 px-3 w-28 text-center">سعر الوحدة</th>
+                  <th className="py-2.5 px-3 w-28 text-center">القيمة الإجمالية</th>
                   <th className="py-2.5 px-3">ملاحظات</th>
                 </tr>
               </thead>
@@ -342,6 +366,12 @@ export const ProductionVoucherModal: React.FC<ProductionVoucherModalProps> = ({
                     <td className="py-2.5 px-3 text-slate-600 font-mono">
                       {r.baseQuantity} {r.baseUnitName}
                     </td>
+                    <td className="py-2.5 px-3 text-center font-mono font-medium text-slate-700">
+                      {r.unitPrice > 0 ? `${r.unitPrice.toFixed(2)} ر.س` : '-'}
+                    </td>
+                    <td className="py-2.5 px-3 text-center font-mono font-bold text-emerald-700">
+                      {r.totalPrice > 0 ? `${r.totalPrice.toFixed(2)} ر.س` : '-'}
+                    </td>
                     <td className="py-2.5 px-3 text-slate-500 text-[11px]">{r.notes || '-'}</td>
                   </tr>
                 ))}
@@ -350,7 +380,7 @@ export const ProductionVoucherModal: React.FC<ProductionVoucherModalProps> = ({
           </div>
 
           {/* Details & Notes */}
-          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+          <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
             <div>
               <span className="text-slate-500">أمين المستودع المسؤول: </span>
               <strong className="text-slate-900">
@@ -358,11 +388,17 @@ export const ProductionVoucherModal: React.FC<ProductionVoucherModalProps> = ({
               </strong>
             </div>
             <div>
-              <span className="text-slate-500">إجمالي الأصناف بالسند: </span>
+              <span className="text-slate-500">إجمالي الأصناف: </span>
               <strong className="text-slate-900">{displayRows.length} صنف</strong>
             </div>
+            <div>
+              <span className="text-slate-500">إجمالي القيمة: </span>
+              <strong className="text-emerald-700 font-bold">
+                {displayRows.reduce((a, b) => a + b.totalPrice, 0).toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س
+              </strong>
+            </div>
             {voucherRecord.notes && (
-              <div className="sm:col-span-2 pt-1 text-slate-600">
+              <div className="sm:col-span-3 pt-1 text-slate-600">
                 <strong>ملاحظات السند:</strong> {voucherRecord.notes}
               </div>
             )}

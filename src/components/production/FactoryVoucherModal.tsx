@@ -2,6 +2,7 @@ import React from 'react';
 import { X, Printer, Download, Factory, ArrowUpRight, ArrowDownLeft, FileText, CheckCircle2 } from 'lucide-react';
 import { StockMovement, Item, Unit, Category } from '../../types/inventory';
 import { useInventory } from '../../context/InventoryContext';
+import { findItemInList } from '../../utils/productionHelpers';
 
 interface FactoryVoucherModalProps {
   isOpen: boolean;
@@ -228,19 +229,21 @@ export const FactoryVoucherModal: React.FC<FactoryVoucherModalProps> = ({
   <table>
     <thead>
       <tr>
-        <th style="width: 50px; text-align: center;">#</th>
+        <th style="width: 45px; text-align: center;">#</th>
         <th>رمز الصنف (SKU)</th>
         <th>اسم الصنف</th>
         <th>القسم / التصنيف</th>
         <th style="text-align: center;">الكمية المسجلة</th>
         <th>الوحدة</th>
         <th style="text-align: center;">المعادل بالوحدة الأساسية</th>
+        <th style="text-align: center;">سعر الوحدة</th>
+        <th style="text-align: center;">القيمة الإجمالية</th>
       </tr>
     </thead>
     <tbody>
       ${factoryMovements
         .map((m, idx) => {
-          const itm = items.find((i) => i.id === m.itemId) || item;
+          const itm = findItemInList(items, m.itemId, m.itemCode, m.itemName) || items.find((i) => i.id === m.itemId) || item;
           const itmName = itm?.name || m.itemName || (m.notes && m.notes.length < 30 ? m.notes : 'صنف تصنيع');
           const itmCode = itm?.code || m.itemCode || '-';
           const unt = units.find((u) => u.id === m.unitId) || unit;
@@ -249,8 +252,15 @@ export const FactoryVoucherModal: React.FC<FactoryVoucherModalProps> = ({
           const buName = bu?.name || 'وحدة';
           const cat = categories.find((c) => c.id === itm?.categoryId) || category;
           const catName = cat?.name || '-';
-          const qty = typeof m.quantity === 'number' && !isNaN(m.quantity) ? m.quantity : Number(m.quantity) || 0;
-          const baseQty = typeof m.baseQuantity === 'number' && !isNaN(m.baseQuantity) ? m.baseQuantity : Number(m.baseQuantity) || qty;
+          const qty = typeof m.quantity === 'number' && !isNaN(m.quantity) && m.quantity > 0
+            ? m.quantity
+            : (typeof m.baseQuantity === 'number' && !isNaN(m.baseQuantity) ? m.baseQuantity : Number(m.quantity) || Number(m.baseQuantity) || 0);
+          const baseQty = typeof m.baseQuantity === 'number' && !isNaN(m.baseQuantity) && m.baseQuantity > 0
+            ? m.baseQuantity
+            : (Number(m.baseQuantity) || qty);
+
+          const unitPrice = Number(itm?.costPrice ?? itm?.salePrice ?? 0);
+          const totalVal = Math.round(baseQty * unitPrice * 100) / 100;
 
           return `
             <tr>
@@ -258,12 +268,18 @@ export const FactoryVoucherModal: React.FC<FactoryVoucherModalProps> = ({
               <td style="font-family: monospace; font-weight: bold;">${itmCode}</td>
               <td style="font-weight: 700;">${itmName}</td>
               <td>${catName}</td>
-              <td style="text-align: center; font-weight: 900; font-size: 15px; color: ${isOut ? '#b91c1c' : '#047857'};">
+              <td style="text-align: center; font-weight: 900; font-size: 14px; color: ${isOut ? '#b91c1c' : '#047857'};">
                 ${isOut ? '-' : '+'}${qty}
               </td>
               <td>${untName}</td>
               <td style="text-align: center; font-weight: bold;">
                 ${baseQty} ${buName}
+              </td>
+              <td style="text-align: center; font-family: monospace; font-weight: bold;">
+                ${unitPrice > 0 ? `${unitPrice.toFixed(2)} ر.س` : '-'}
+              </td>
+              <td style="text-align: center; font-family: monospace; font-weight: 900; color: ${isOut ? '#b91c1c' : '#047857'};">
+                ${totalVal > 0 ? `${totalVal.toFixed(2)} ر.س` : '-'}
               </td>
             </tr>
           `;
@@ -271,6 +287,16 @@ export const FactoryVoucherModal: React.FC<FactoryVoucherModalProps> = ({
         .join('')}
     </tbody>
   </table>
+
+  <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px 16px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; font-size: 13px;">
+    <div><strong>إجمالي عدد الأصناف بالسند:</strong> ${factoryMovements.length} صنف</div>
+    <div><strong>إجمالي القيمة التقديرية للسند:</strong> <span style="font-size: 15px; font-weight: 900; color: #0f172a;">${factoryMovements.reduce((acc, m) => {
+      const itm = items.find((i) => i.id === m.itemId) || item;
+      const bQty = Number(m.baseQuantity ?? m.quantity ?? 0);
+      const pr = Number(itm?.costPrice ?? itm?.salePrice ?? 0);
+      return acc + (bQty * pr);
+    }, 0).toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س</span></div>
+  </div>
 
   ${
     movement.notes
@@ -424,14 +450,16 @@ export const FactoryVoucherModal: React.FC<FactoryVoucherModalProps> = ({
                   <th className="p-2.5">رمز الصنف</th>
                   <th className="p-2.5">اسم الصنف</th>
                   <th className="p-2.5">التصنيف</th>
-                  <th className="p-2.5 text-center">الكمية</th>
+                  <th className="p-2.5 text-center">الكمية المسجلة</th>
                   <th className="p-2.5">الوحدة</th>
-                  <th className="p-2.5 text-center">المعادل بالوحدة الأساسية</th>
+                  <th className="p-2.5 text-center">المعادل بالأساسية</th>
+                  <th className="p-2.5 text-center">سعر الوحدة</th>
+                  <th className="p-2.5 text-center">القيمة الإجمالية</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {factoryMovements.map((m, idx) => {
-                  const itm = items.find((i) => i.id === m.itemId) || item;
+                  const itm = findItemInList(items, m.itemId, m.itemCode, m.itemName) || items.find((i) => i.id === m.itemId) || item;
                   const itmName = itm?.name || m.itemName || (m.notes && m.notes.length < 30 ? m.notes : 'صنف تصنيع');
                   const itmCode = itm?.code || m.itemCode || '-';
                   const unt = units.find((u) => u.id === m.unitId) || unit;
@@ -440,8 +468,15 @@ export const FactoryVoucherModal: React.FC<FactoryVoucherModalProps> = ({
                   const buName = bu?.name || 'وحدة';
                   const cat = categories.find((c) => c.id === itm?.categoryId) || category;
                   const catName = cat?.name || '-';
-                  const qty = typeof m.quantity === 'number' && !isNaN(m.quantity) ? m.quantity : Number(m.quantity) || 0;
-                  const baseQty = typeof m.baseQuantity === 'number' && !isNaN(m.baseQuantity) ? m.baseQuantity : Number(m.baseQuantity) || qty;
+                  const qty = typeof m.quantity === 'number' && !isNaN(m.quantity) && m.quantity > 0
+                    ? m.quantity
+                    : (typeof m.baseQuantity === 'number' && !isNaN(m.baseQuantity) ? m.baseQuantity : Number(m.quantity) || Number(m.baseQuantity) || 0);
+                  const baseQty = typeof m.baseQuantity === 'number' && !isNaN(m.baseQuantity) && m.baseQuantity > 0
+                    ? m.baseQuantity
+                    : (Number(m.baseQuantity) || qty);
+
+                  const unitCost = Number(itm?.costPrice ?? itm?.salePrice ?? 0);
+                  const totalCost = Math.round(baseQty * unitCost * 100) / 100;
 
                   return (
                     <tr key={m.id || idx} className="hover:bg-slate-50/50">
@@ -452,18 +487,48 @@ export const FactoryVoucherModal: React.FC<FactoryVoucherModalProps> = ({
                       <td className="p-2.5 text-center font-black text-sm">
                         <span className={isOut ? 'text-rose-700' : 'text-emerald-700'}>
                           {isOut ? '-' : '+'}
-                          {qty}
+                          {qty.toLocaleString('ar-SA')}
                         </span>
                       </td>
                       <td className="p-2.5 font-bold text-slate-700">{untName}</td>
                       <td className="p-2.5 text-center font-mono font-bold text-slate-800">
-                        {baseQty} {buName}
+                        {baseQty.toLocaleString('ar-SA')} {buName}
+                      </td>
+                      <td className="p-2.5 text-center font-mono font-bold text-slate-700">
+                        {unitCost > 0 ? `${unitCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` : '-'}
+                      </td>
+                      <td className="p-2.5 text-center font-mono font-black text-slate-900">
+                        {totalCost > 0 ? (
+                          <span className={isOut ? 'text-rose-700' : 'text-emerald-700'}>
+                            {totalCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س
+                          </span>
+                        ) : (
+                          <span className="text-slate-300">-</span>
+                        )}
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+          </div>
+
+          {/* Voucher Total Summary Card */}
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between text-xs">
+            <span className="text-slate-600 font-bold">
+              إجمالي عدد الأصناف بالسند: <strong>{factoryMovements.length} صنف</strong>
+            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-slate-500 font-bold">إجمالي القيمة التقديرية للسند:</span>
+              <span className="font-mono text-sm font-black text-slate-900 bg-white px-3 py-1 rounded-lg border border-slate-200">
+                {factoryMovements.reduce((acc, m) => {
+                  const itm = items.find((i) => i.id === m.itemId) || item;
+                  const bQty = Number(m.baseQuantity ?? m.quantity ?? 0);
+                  const pr = Number(itm?.costPrice ?? itm?.salePrice ?? 0);
+                  return acc + (bQty * pr);
+                }, 0).toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س
+              </span>
+            </div>
           </div>
 
           {/* Notes */}

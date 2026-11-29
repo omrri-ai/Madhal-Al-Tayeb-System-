@@ -11,9 +11,10 @@ import {
   Unit,
   AuditLogEntry,
 } from '../types/inventory';
-import { DateRangeResult, isRecordInDateRange, formatArabicDate } from './reportDateFilters';
+import { DateRangeResult, isRecordInDateRange, formatArabicDate, formatArabicDateTime } from './reportDateFilters';
 import { isIncomingMovement, isOutgoingMovement } from './arabicSearch';
 import { isSilentMovement } from './stockRules';
+import { resolveMovementItemDetails, findItemInList } from './productionHelpers';
 
 export type ReportSectionKey =
   | 'items'
@@ -727,99 +728,184 @@ function classifyMovementCategory(
   return 'incoming';
 }
 
+// Helper to identify factory/production movements
+export function isFactoryMovementRecord(m: StockMovement, items: Item[]): boolean {
+  if (!m) return false;
+  const item = findItemInList(items, m.itemId, m.itemCode, m.itemName);
+  const ref = (m.referenceNumber || '').toUpperCase();
+  const typeStr = (m.type as string) || '';
+  const notes = (m.notes || '').toLowerCase();
+  const destName = (m.destinationName || '').toLowerCase();
+  const destType = (m.destinationType as string) || '';
+
+  return Boolean(
+    m.type === 'MFG_OUT' ||
+    m.type === 'MFG_IN' ||
+    m.type === 'PRODUCTION_RECEIPT' ||
+    m.type === 'PRODUCTION_DISPATCH' ||
+    m.type === 'PRODUCTION_RETURN' ||
+    typeStr === 'خروج للمصنع' ||
+    typeStr === 'وارد من المصنع' ||
+    ref.startsWith('MFG-') ||
+    ref.startsWith('PRD-') ||
+    ref.startsWith('MFG_') ||
+    destType === 'PRODUCTION' ||
+    destType === 'FACTORY' ||
+    destName.includes('مصنع') ||
+    destName.includes('إنتاج') ||
+    (item?.isProductionItem && (m.type === 'IN' || m.type === 'OUT')) ||
+    notes.includes('مصنع') ||
+    notes.includes('تصنيع') ||
+    notes.includes('إنتاج') ||
+    notes.includes('تشغيل')
+  );
+}
+
 // 3. GENERATOR: Production & Manufacturing
 export function generateProductionReport(
   data: InventoryContextData,
   dateRange: DateRangeResult,
-  extraFilter?: { customData?: ProductionOrder[] }
+  extraFilter?: { customData?: any[]; factoryMovements?: StockMovement[] }
 ): GeneratedSectionData {
-  let filtered = extraFilter?.customData && Array.isArray(extraFilter.customData) && extraFilter.customData.length > 0
-    ? extraFilter.customData
-    : data.productionOrders.filter((p) =>
-        isRecordInDateRange(p.date || p.createdAt, dateRange)
-      );
+  // Check if factory movements or custom data was passed
+  const rawCustom = extraFilter?.factoryMovements || extraFilter?.customData;
+  let customMovements: StockMovement[] | null = null;
+  let customOrders: ProductionOrder[] | null = null;
 
+  if (Array.isArray(rawCustom) && rawCustom.length > 0) {
+    if ('itemId' in rawCustom[0] || 'type' in rawCustom[0]) {
+      customMovements = rawCustom as StockMovement[];
+    } else if ('orderNumber' in rawCustom[0]) {
+      customOrders = rawCustom as ProductionOrder[];
+    }
+  }
+
+  // 1. Gather Factory Operations (Movements)
   let prodMovements: StockMovement[] = [];
-  if (filtered.length === 0 && data.movements) {
+  if (customMovements) {
+    prodMovements = customMovements.filter((m) =>
+      dateRange.period === 'all' || isRecordInDateRange(m.date || m.createdAt, dateRange)
+    );
+    if (prodMovements.length === 0 && customMovements.length > 0) {
+      prodMovements = customMovements;
+    }
+  } else if (data.movements) {
     prodMovements = data.movements.filter((m) => {
       if (!m || !isRecordInDateRange(m.date || m.createdAt, dateRange)) return false;
-      const item = data.items.find((i) => i.id === m.itemId);
-      return (
-        m.type === 'MFG_OUT' ||
-        m.type === 'MFG_IN' ||
-        (m.type as string) === 'خروج للمصنع' ||
-        (m.type as string) === 'وارد من المصنع' ||
-        (m.referenceNumber && (m.referenceNumber.startsWith('MFG-OUT-') || m.referenceNumber.startsWith('MFG-IN-'))) ||
-        (m.destinationType as string) === 'PRODUCTION' ||
-        (m.destinationType as string) === 'FACTORY' ||
-        (m.notes || '').toLowerCase().includes('إنتاج') ||
-        (m.notes || '').toLowerCase().includes('مصنع')
-      );
+      return isFactoryMovementRecord(m, data.items);
     });
   }
 
-  if (filtered.length === 0 && prodMovements.length > 0) {
+  // 2. Gather Production Orders
+  const ordersSource = customOrders || data.productionOrders || [];
+  const matchingOrders = ordersSource.filter((p) =>
+    dateRange.period === 'all' || isRecordInDateRange(p.date || p.createdAt, dateRange)
+  );
+
+  // PRIMARY: If factory movements exist (as used by ProductionView operations log)
+  if (prodMovements.length > 0 || matchingOrders.length === 0) {
+    // Sort descending by date (newest first / الأحدث أولاً)
+    prodMovements.sort(
+      (a, b) => new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime()
+    );
+
+    let outCount = 0;
+    let inCount = 0;
+    let totalOutBase = 0;
+    let totalInBase = 0;
+    let totalOutValue = 0;
+    let totalInValue = 0;
+
     const rows = prodMovements.map((m, index) => {
-      const item = data.items.find((i) => i.id === m.itemId);
-      const unit = data.units.find((u) => u.id === m.unitId)?.name || 'وحدة';
-      const baseUnit = data.units.find((u) => u.id === item?.baseUnitId)?.name || 'وحدة';
-      const isOut = m.type === 'MFG_OUT' || (m.type as string) === 'خروج للمصنع';
+      const details = resolveMovementItemDetails(m, data.items, data.units, data.categories);
+
+      if (details.isOut) {
+        outCount++;
+        totalOutBase += details.baseQty;
+        totalOutValue += details.totalCost;
+      } else {
+        inCount++;
+        totalInBase += details.baseQty;
+        totalInValue += details.totalCost;
+      }
 
       return [
         index + 1,
-        m.referenceNumber || `MFG-${m.id.substring(0, 6)}`,
-        formatArabicDate(m.date || m.createdAt),
-        isOut ? 'أمر صرف مواد للمصنع (إذن صرف وتشغيل)' : 'وارد من المصنع / استلام إنتاج',
-        item ? `${item.name} (${item.code || '-'})` : (m.itemName || 'صنف تصنيع'),
-        `${(m.quantity || 0).toLocaleString('ar-SA')} ${unit}`,
-        `${(m.baseQuantity || m.quantity || 0).toLocaleString('ar-SA')} ${baseUnit}`,
+        m.referenceNumber || `#MFG-${m.id.substring(0, 6)}`,
+        formatArabicDateTime(m.date || m.createdAt),
+        details.typeLabel,
+        details.itemName,
+        details.itemCode,
+        details.categoryName,
+        `${details.isOut ? '-' : '+'}${details.rawQty.toLocaleString('ar-SA')} ${details.unitName}`,
+        `${details.baseQty.toLocaleString('ar-SA')} ${details.baseUnitName}`,
+        details.unitCost > 0 ? `${details.unitCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` : '-',
+        details.totalCost > 0 ? `${details.totalCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` : '-',
         m.notes || '-',
       ];
     });
 
     const columns = [
       '#',
-      'رقم السند / المرجع',
+      'رقم السند المرجعي',
       'التاريخ والوقت',
-      'نوع الحركة',
-      'الصنف',
-      'الكمية والوحدة',
-      'المعادل بالأساسية',
-      'الملاحظات',
+      'نوع العملية (ما دخل وما خرج)',
+      'اسم الصنف والبيان',
+      'رمز الصنف (SKU)',
+      'القسم / التصنيف',
+      'الكمية والوحدة المسجلة',
+      'المعادل بالوحدة الأساسية',
+      'سعر التكلفة للوحدة',
+      'القيمة الإجمالية',
+      'البيان والملاحظات',
     ];
 
+    const grandTotalValue = totalOutValue + totalInValue;
     const kpis = [
-      { label: 'إجمالي حركات الإنتاج والمصنع', value: prodMovements.length.toLocaleString('ar-SA') },
-      { label: 'الوارد والصادر للإنتاج', value: prodMovements.length.toLocaleString('ar-SA') },
+      { label: 'إجمالي حركات المصنع (ما دخل وما خرج)', value: `${prodMovements.length.toLocaleString('ar-SA')} حركة` },
+      { label: 'ما خرج للمصنع (صرف خامات)', value: `${outCount.toLocaleString('ar-SA')} حركة (${totalOutBase.toLocaleString('ar-SA')} بالأساسية)` },
+      { label: 'ما دخل من المصنع (وارد إنتاج)', value: `${inCount.toLocaleString('ar-SA')} حركة (${totalInBase.toLocaleString('ar-SA')} بالأساسية)` },
+      { label: 'إجمالي القيمة التقديرية (التكلفة)', value: `${grandTotalValue.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` },
     ];
 
     return {
       key: 'production',
-      title: 'قسم الإنتاج والتصنيع',
+      title: 'قسم الإنتاج والتصنيع (كشف تفصيلي دقيق لما دخل وخرج مع الأصناف والأسعار)',
       totalCount: prodMovements.length,
       kpis,
       columns,
       rows,
-      toHtml: () => renderSectionHtml('قسم الإنتاج والتصنيع', prodMovements.length, kpis, columns, rows),
+      toHtml: () =>
+        renderSectionHtml('قسم الإنتاج والتصنيع - سجل حركات المصنع (ما دخل وما خرج)', prodMovements.length, kpis, columns, rows),
     };
   }
 
-  filtered.sort((a, b) => new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime());
+  // SECONDARY: If production orders exist
+  matchingOrders.sort(
+    (a, b) => new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime()
+  );
 
   let inProgressCount = 0;
   let completedCount = 0;
   let totalPlanned = 0;
   let totalProduced = 0;
+  let totalEstimatedPlannedVal = 0;
 
-  const rows = filtered.map((p, index) => {
-    const targetItem = data.items.find((i) => i.id === p.targetItemId);
-    const unit = data.units.find((u) => u.id === p.targetUnitId)?.name || 'حبة';
+  const rows = matchingOrders.map((p, index) => {
+    const targetItem = p.targetItemId ? data.items.find((i) => i.id === p.targetItemId) : null;
+    const unit = p.targetUnitId
+      ? data.units.find((u) => u.id === p.targetUnitId)?.name || 'حبة'
+      : 'حبة';
 
     const planned = p.plannedQuantity || 0;
     const produced = p.finishedGood?.completedQuantity || 0;
+    const unitCost = Number(targetItem?.costPrice ?? targetItem?.salePrice ?? 0);
+    const plannedVal = Math.round(planned * unitCost * 100) / 100;
+    const producedVal = Math.round(produced * unitCost * 100) / 100;
 
     totalPlanned += planned;
     totalProduced += produced;
+    totalEstimatedPlannedVal += plannedVal;
 
     if (p.status === 'COMPLETED') completedCount++;
     if (p.status === 'OPEN' || p.status === 'PENDING_RECEIPT') inProgressCount++;
@@ -831,18 +917,36 @@ export function generateProductionReport(
     else if (p.status === 'CANCELLED') statusLabel = 'ملغى';
 
     const pct = planned > 0 ? Math.round((produced / planned) * 100) : 0;
+    const targetNameDisplay = targetItem
+      ? `${targetItem.name}${targetItem.code ? ` (${targetItem.code})` : ''}`
+      : (p.title || 'منتج نهائي');
+
+    const materialsText =
+      p.materials && p.materials.length > 0
+        ? p.materials
+            .map((mat) => {
+              const mItem = data.items.find((i) => i.id === mat.itemId);
+              const mUnit = data.units.find((u) => u.id === mat.unitId)?.name || 'وحدة';
+              const mCost = Number(mItem?.costPrice ?? mItem?.salePrice ?? 0);
+              const mTotal = (mat.dispatchedQuantity || 0) * mCost;
+              return `${mItem?.name || 'مادة'}: ${mat.dispatchedQuantity || 0} ${mUnit}${mCost > 0 ? ` (بسعر ${mCost} ر.س = ${mTotal} ر.س)` : ''}`;
+            })
+            .join('، ')
+        : 'لا توجد مواد';
 
     return [
       index + 1,
-      p.orderNumber,
+      p.orderNumber || `PRD-${index + 1}`,
       formatArabicDate(p.date || p.createdAt),
-      p.title,
-      targetItem ? `${targetItem.name} (${targetItem.code || '-'})` : '-',
+      p.title || 'أمر تشغيل',
+      targetNameDisplay,
       `${planned.toLocaleString('ar-SA')} ${unit}`,
       `${produced.toLocaleString('ar-SA')} ${unit}`,
+      unitCost > 0 ? `${unitCost.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` : '-',
+      plannedVal > 0 ? `${plannedVal.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` : '-',
       `${pct}%`,
       statusLabel,
-      `${(p.materials?.length || 0).toLocaleString('ar-SA')} مواد خامة`,
+      materialsText,
     ];
   });
 
@@ -851,29 +955,32 @@ export function generateProductionReport(
     'رقم أمر الإنتاج',
     'التاريخ',
     'عنوان الأمر',
-    'المنتج النهائي',
+    'المنتج النهائي (الصنف)',
     'الكمية المخططة',
     'الكمية المنتجة',
+    'سعر التكلفة للوحدة',
+    'إجمالي القيمة المخططة',
     'نسبة الإنجاز',
     'الحالة',
-    'المواد المصروفة',
+    'المواد المصروفة وأصنافها وتكلفتها',
   ];
 
   const kpis = [
-    { label: 'إجمالي أوامر الإنتاج', value: filtered.length.toLocaleString('ar-SA') },
+    { label: 'إجمالي أوامر الإنتاج', value: `${matchingOrders.length.toLocaleString('ar-SA')} أمر` },
     { label: 'أوامر قيد التصنيع', value: inProgressCount.toLocaleString('ar-SA') },
     { label: 'أوامر مكتملة', value: completedCount.toLocaleString('ar-SA') },
-    { label: 'إجمالي الوحدات المنتجة', value: totalProduced.toLocaleString('ar-SA') },
+    { label: 'إجمالي القيمة التقديرية للإنتاج', value: `${totalEstimatedPlannedVal.toLocaleString('ar-SA', { minimumFractionDigits: 2 })} ر.س` },
   ];
 
   return {
     key: 'production',
-    title: 'قسم الإنتاج والتصنيع',
-    totalCount: filtered.length,
+    title: 'قسم الإنتاج والتصنيع (أوامر الإنتاج والكميات والأسعار)',
+    totalCount: matchingOrders.length,
     kpis,
     columns,
     rows,
-    toHtml: () => renderSectionHtml('قسم الإنتاج والتصنيع', filtered.length, kpis, columns, rows),
+    toHtml: () =>
+      renderSectionHtml('قسم الإنتاج والتصنيع - أوامر الإنتاج والكميات والأسعار', matchingOrders.length, kpis, columns, rows),
   };
 }
 

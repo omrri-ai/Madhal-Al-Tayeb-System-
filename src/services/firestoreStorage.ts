@@ -345,6 +345,35 @@ export const FirestoreStorage = {
     }
   },
 
+  // Batch Delete Movements (used for reverting inventory adjustments safely & atomically)
+  async deleteMovementsBatch(movementIds: string[], reason?: string): Promise<number> {
+    verifyAdminWritePermission('التراجع عن التسويات الجردية وحذف الحركات المحددة');
+    const uniqueIds = Array.from(new Set((movementIds || []).filter((id) => Boolean(id && String(id).trim()))));
+    if (uniqueIds.length === 0) return 0;
+
+    try {
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+        const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const id of chunk) {
+          batch.delete(doc(db, 'movements', id));
+        }
+        await batch.commit();
+      }
+      await this.recordAuditLog(
+        'REVERT_ADJUSTMENTS',
+        'movement',
+        uniqueIds.slice(0, 5).join(','),
+        reason || `التراجع عن ${uniqueIds.length} تسوية جردية وحذفها من قاعدة البيانات`
+      );
+      return uniqueIds.length;
+    } catch (err) {
+      console.error('Error batch-deleting movements from Firestore:', err);
+      throw err;
+    }
+  },
+
   // Save Branch
   async saveBranch(branch: Branch): Promise<void> {
     verifyAdminWritePermission(`حفظ الفرع ${branch.name}`);

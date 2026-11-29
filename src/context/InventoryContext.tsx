@@ -217,6 +217,15 @@ interface InventoryContextType {
     isHidden?: boolean;
   }) => { success: boolean; error?: string };
   adjustStockSilently: (itemId: string, newTargetStock: number, reason?: string) => { success: boolean; error?: string };
+  revertAdjustments: (
+    movementIds: string[],
+    reason?: string
+  ) => Promise<{
+    success: boolean;
+    revertedCount: number;
+    skippedItems?: { itemName: string; resultingStock: number }[];
+    error?: string;
+  }>;
 
   // Returns actions
   addReturn: (returnData: {
@@ -2748,10 +2757,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!ensureAdmin('تعديل حركة مخزنية')) {
         return { success: false, error: 'غير مصرح: وضع مسؤول المصنع مخصص للمشاهدة فقط' };
       }
-      const existing = movements.find((m) => m.id === id);
+      const existing = movementsRef.current.find((m) => m.id === id);
       if (!existing) return { success: false, error: 'الحركة غير موجودة' };
 
-      const item = items.find((i) => i.id === existing.itemId);
+      const item = itemsRef.current.find((i) => i.id === existing.itemId);
       if (!item) return { success: false, error: 'الصنف المرتبط بالحركة غير موجود' };
 
       if (!data.quantity || data.quantity <= 0) {
@@ -2760,10 +2769,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       // Determine factor
       let factor = 1;
+      const selectedUnit = unitsRef.current.find((u) => u.id === data.unitId);
       if (data.unitId !== item.baseUnitId) {
-        const conv = item.conversions.find((c) => c.unitId === data.unitId);
+        const conv = (item.conversions || []).find((c) => c.unitId === data.unitId);
         if (!conv) {
-          const selectedUnit = units.find((u) => u.id === data.unitId);
           return {
             success: false,
             error: `لم يتم تحديد تحويل معتمد للوحدة (${selectedUnit?.name || 'المختارة'}) لهذا الصنف.`,
@@ -2772,52 +2781,54 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         factor = conv.factorToBase;
       }
 
-      const newBaseQuantity = Math.round(data.quantity * factor * 1000) / 1000;
+      const newBaseQuantity = Math.round(Number(data.quantity) * factor * 1000) / 1000;
 
-      // Integrity Check: Calculate new balance if this edit is applied
-      // 1. Remove old movement's effect
+      // Integrity Check using exact signedBaseQty for ALL movement types (IN, OUT, MFG_IN, MFG_OUT, etc.)
       const currentStock = getItemStock(item.id);
-      let stockWithoutThisMovement = currentStock;
-      if (existing.type === 'IN') {
-        stockWithoutThisMovement -= existing.baseQuantity;
-      } else {
-        stockWithoutThisMovement += existing.baseQuantity;
-      }
+      const oldSignedDelta = signedBaseQty(existing);
+      const newSignedDelta = signedBaseQty({
+        type: data.type,
+        quantity: Number(data.quantity),
+        factorApplied: factor,
+        baseQuantity:
+          data.type === 'ADJUSTMENT' && existing.baseQuantity < 0
+            ? -Math.abs(newBaseQuantity)
+            : newBaseQuantity,
+      });
 
-      // 2. Add new movement's effect
-      let resultingStock = stockWithoutThisMovement;
-      if (data.type === 'IN') {
-        resultingStock += newBaseQuantity;
-      } else {
-        resultingStock -= newBaseQuantity;
-      }
+      const resultingStock = Math.round((currentStock - oldSignedDelta + newSignedDelta) * 1000) / 1000;
 
-      resultingStock = Math.round(resultingStock * 1000) / 1000;
-
-      if (resultingStock < 0) {
-        const baseUnit = units.find((u) => u.id === item.baseUnitId)?.name || 'وحدة';
+      if (resultingStock < -0.0005) {
+        const baseUnit = unitsRef.current.find((u) => u.id === item.baseUnitId)?.name || 'وحدة';
         return {
           success: false,
-          error: `لا يمكن تعديل الحركة: هذا التعديل سيتسبب في رصيد سالب (${resultingStock} ${baseUnit}) للصنف "${item.name}".`,
+          error: `لا يمكن تعديل الحركة: هذا التعديل سيتسبب في رصيد سالب (${resultingStock} ${baseUnit}) للصنف "${item.name}" لأن جزءاً من الكمية تم صرفه بالفعل.`,
         };
       }
 
       const updatedMovement: StockMovement = {
         ...existing,
         unitId: data.unitId,
+        unitName: selectedUnit?.name || existing.unitName,
+        itemName: item.name,
+        itemCode: item.code,
         quantity: Number(data.quantity),
         type: data.type,
         factorApplied: factor,
-        baseQuantity: newBaseQuantity,
+        baseQuantity:
+          data.type === 'ADJUSTMENT' && existing.baseQuantity < 0
+            ? -Math.abs(newBaseQuantity)
+            : newBaseQuantity,
         date: data.date,
         referenceNumber: data.referenceNumber?.trim(),
         notes: data.notes?.trim(),
         updatedAt: new Date().toISOString(),
       };
 
-      const updatedMovements = movements.map((m) => (m.id === id ? updatedMovement : m));
+      const updatedMovements = movementsRef.current.map((m) => (m.id === id ? updatedMovement : m));
       setMovements(updatedMovements);
       movementsRef.current = updatedMovements;
+
       // Auto-save updated movement directly to Cloud Firestore
       FirestoreStorage.saveMovement(updatedMovement).catch((err) => {
         console.warn('Auto-save update movement to Firestore deferred:', err);
@@ -2826,17 +2837,32 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         operationType: 'تعديل',
         entityType: 'حركة مخزنية',
         entityId: id,
-        entityName: `${item.name} (${updatedMovement.type === 'IN' ? 'وارد' : 'صادر'})`,
-        reason: data.notes?.trim() || 'تعديل كمية/بيانات الحركة المخزنية',
+        entityName: `${item.name} (${existing.quantity} ← ${updatedMovement.quantity} ${selectedUnit?.name || ''})`,
+        reason: data.notes?.trim() || `تصحيح كمية السند من ${existing.quantity} إلى ${updatedMovement.quantity}`,
         userName: OWNER_EMAIL,
         dataBefore: existing,
         dataAfter: updatedMovement,
-      }).catch((e) => console.warn(e));
-      persistChanges(units, categories, items, updatedMovements, branches, returns);
-      showToast(`تم تعديل الحركة بنجاح`, 'success');
+      })
+        .then(() => refreshAuditLogs())
+        .catch((e) => console.warn(e));
+
+      persistChanges(
+        unitsRef.current,
+        categoriesRef.current,
+        itemsRef.current,
+        updatedMovements,
+        branchesRef.current,
+        returnsRef.current,
+        damagedRecordsRef.current,
+        productionOrdersRef.current
+      );
+      showToast(
+        `تم تعديل كمية "${item.name}" بنجاح (${existing.quantity} ← ${updatedMovement.quantity}) وتحديث الرصيد إلى ${resultingStock}`,
+        'success'
+      );
       return { success: true };
     },
-    [movements, items, units, categories, branches, returns, getItemStock, persistChanges, showToast, ensureAdmin]
+    [getItemStock, persistChanges, showToast, ensureAdmin, refreshAuditLogs]
   );
 
   const deleteMovement = useCallback(
@@ -2844,18 +2870,19 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!ensureAdmin('حذف حركة مخزنية')) {
         return { success: false, error: 'غير مصرح: وضع مسؤول المصنع مخصص للمشاهدة فقط' };
       }
-      const existing = movements.find((m) => m.id === id);
+      const existing = movementsRef.current.find((m) => m.id === id);
       if (!existing) return { success: false, error: 'الحركة غير موجودة' };
 
-      const item = items.find((i) => i.id === existing.itemId);
+      const item = itemsRef.current.find((i) => i.id === existing.itemId);
       if (!item) return { success: false, error: 'الصنف غير موجود' };
 
-      // If deleting an IN movement, stock will decrease. Verify it doesn't cause negative stock!
-      if (existing.type === 'IN') {
+      // If deleting an incoming movement (positive signed delta), verify it doesn't cause negative stock!
+      const signedDelta = signedBaseQty(existing);
+      if (signedDelta > 0) {
         const currentStock = getItemStock(item.id);
-        if (!canWithdraw(currentStock, existing.baseQuantity)) {
-          const baseUnit = units.find((u) => u.id === item.baseUnitId)?.name || 'وحدة';
-          const resultingStock = Math.round((currentStock - existing.baseQuantity) * 1000) / 1000;
+        if (!canWithdraw(currentStock, signedDelta)) {
+          const baseUnit = unitsRef.current.find((u) => u.id === item.baseUnitId)?.name || 'وحدة';
+          const resultingStock = Math.round((currentStock - signedDelta) * 1000) / 1000;
           return {
             success: false,
             error: `لا يمكن حذف حركة الدخول: الكمية تم صرفها بالفعل في حركات لاحقة، وحذفها سيؤدي إلى رصيد سالب (${resultingStock} ${baseUnit}).`,
@@ -2863,8 +2890,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
-      const updatedMovements = movements.filter((m) => m.id !== id);
+      const updatedMovements = movementsRef.current.filter((m) => m.id !== id);
       setMovements(updatedMovements);
+      movementsRef.current = updatedMovements;
       try {
         FirestoreStorage.deleteMovement(id).catch((e) => console.warn(e));
       } catch {}
@@ -2877,12 +2905,23 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         userName: OWNER_EMAIL,
         dataBefore: existing,
         dataAfter: null,
-      }).catch((e) => console.warn(e));
-      persistChanges(units, categories, items, updatedMovements, branches, returns);
+      })
+        .then(() => refreshAuditLogs())
+        .catch((e) => console.warn(e));
+      persistChanges(
+        unitsRef.current,
+        categoriesRef.current,
+        itemsRef.current,
+        updatedMovements,
+        branchesRef.current,
+        returnsRef.current,
+        damagedRecordsRef.current,
+        productionOrdersRef.current
+      );
       showToast(`تم حذف الحركة بنجاح مع تحديث الرصيد`, 'success');
       return { success: true };
     },
-    [movements, items, units, categories, branches, returns, getItemStock, persistChanges, showToast, ensureAdmin]
+    [getItemStock, persistChanges, showToast, ensureAdmin, refreshAuditLogs]
   );
 
   const adjustItemStock = useCallback(
@@ -3037,6 +3076,151 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return { success: true };
     },
     [items, movements, units, categories, branches, returns, getItemStock, persistChanges, showToast, ensureAdmin]
+  );
+
+  // Batch Revert Inventory Adjustments (both visible and silent adjustments)
+  const revertAdjustments = useCallback(
+    async (
+      movementIds: string[],
+      reason?: string
+    ): Promise<{
+      success: boolean;
+      revertedCount: number;
+      skippedItems?: { itemName: string; resultingStock: number }[];
+      error?: string;
+    }> => {
+      if (!ensureAdmin('التراجع عن التسويات الجردية واسترجاع الكميات')) {
+        return { success: false, revertedCount: 0, error: 'غير مصرح: وضع مسؤول المصنع مخصص للمشاهدة فقط' };
+      }
+
+      const idSet = new Set((movementIds || []).filter(Boolean));
+      if (idSet.size === 0) {
+        return { success: false, revertedCount: 0, error: 'يرجى تحديد تسوية جردية واحدة على الأقل للتراجع عنها' };
+      }
+
+      const currentMovs = movementsRef.current;
+      const targetAdjustments = currentMovs.filter((m) => {
+        if (!m || !idSet.has(m.id)) return false;
+        const ref = (m.referenceNumber || '').toUpperCase();
+        const notes = m.notes || '';
+        return m.type === 'ADJUSTMENT' || ref.startsWith('ADJ-') || notes.includes('تسوية');
+      });
+
+      if (targetAdjustments.length === 0) {
+        return { success: false, revertedCount: 0, error: 'لم يتم العثور على تسويات جردية مطابقة للتراجع عنها' };
+      }
+
+      // Group adjustments by itemId to validate resulting stock safely (prevent negative balances)
+      const byItem = new Map<string, StockMovement[]>();
+      for (const m of targetAdjustments) {
+        const list = byItem.get(m.itemId) || [];
+        list.push(m);
+        byItem.set(m.itemId, list);
+      }
+
+      const safeIds: string[] = [];
+      const skippedItems: { itemName: string; resultingStock: number }[] = [];
+      const affectedSummary: { itemId: string; itemName: string; stockBefore: number; stockAfter: number; deltaRemoved: number }[] = [];
+
+      for (const [itemId, adjList] of byItem.entries()) {
+        const item = itemsRef.current.find((i) => i.id === itemId);
+        const itemName = item?.name || adjList[0]?.itemName || itemId;
+        const currentStock = getItemStock(itemId);
+        const totalDelta = adjList.reduce((acc, m) => acc + signedBaseQty(m), 0);
+        const projectedStock = Math.round((currentStock - totalDelta) * 1000) / 1000;
+
+        if (projectedStock < -0.0005) {
+          skippedItems.push({ itemName, resultingStock: projectedStock });
+          continue;
+        }
+
+        for (const m of adjList) {
+          safeIds.push(m.id);
+        }
+        affectedSummary.push({
+          itemId,
+          itemName,
+          stockBefore: currentStock,
+          stockAfter: projectedStock,
+          deltaRemoved: Math.round(totalDelta * 1000) / 1000,
+        });
+      }
+
+      if (safeIds.length === 0) {
+        const firstSkip = skippedItems[0];
+        const errMsg = firstSkip
+          ? `لا يمكن التراجع عن التسوية للصنف "${firstSkip.itemName}" لأن الكمية المضافة تم صرفها لاحقاً وسيصبح الرصيد سالباً (${firstSkip.resultingStock}).`
+          : 'تعذر التراجع عن التسويات المحددة لأنها ستؤدي لأرصدة سالبة.';
+        showToast(errMsg, 'error');
+        return { success: false, revertedCount: 0, skippedItems, error: errMsg };
+      }
+
+      const cleanReason =
+        reason?.trim() || 'التراجع عن التسويات الجردية واسترجاع الكميات الأصلية';
+
+      try {
+        // 1. Delete reverted adjustment movements atomically from Cloud Firestore
+        await FirestoreStorage.deleteMovementsBatch(safeIds, cleanReason);
+
+        // 2. Update local React state, refs, and local/IndexedDB cache immediately
+        const safeIdSet = new Set(safeIds);
+        const updatedMovements = movementsRef.current.filter((m) => !safeIdSet.has(m.id));
+        setMovements(updatedMovements);
+        movementsRef.current = updatedMovements;
+
+        try {
+          await StorageService.saveAll({
+            units: unitsRef.current,
+            categories: categoriesRef.current,
+            items: itemsRef.current,
+            movements: updatedMovements,
+            branches: branchesRef.current,
+            returns: returnsRef.current,
+            damagedRecords: damagedRecordsRef.current,
+            productionOrders: productionOrdersRef.current,
+          });
+        } catch (storageErr) {
+          console.warn('StorageService.saveAll error after revertAdjustments:', storageErr);
+        }
+
+        // 3. Record comprehensive immutable audit log
+        FirestoreStorage.recordAuditLog({
+          operationType: 'حذف',
+          entityType: 'تراجع عن تسوية جردية',
+          entityId: safeIds.slice(0, 5).join(','),
+          entityName: `التراجع عن ${safeIds.length} تسوية جردية (${affectedSummary.length} صنف)`,
+          reason: cleanReason,
+          userName: OWNER_EMAIL,
+          dataBefore: affectedSummary.map((a) => ({
+            itemName: a.itemName,
+            stockBeforeRevert: a.stockBefore,
+          })),
+          dataAfter: affectedSummary.map((a) => ({
+            itemName: a.itemName,
+            restoredStock: a.stockAfter,
+          })),
+        }).catch((e) => console.warn(e));
+
+        await refreshAuditLogs();
+
+        const msg =
+          skippedItems.length > 0
+            ? `تم التراجع عن ${safeIds.length} تسوية جردية واسترجاع كميات ${affectedSummary.length} صنف (وتم تجاوز ${skippedItems.length} صنف لمنع الرصيد السالب)`
+            : `تم التراجع عن ${safeIds.length} تسوية جردية واسترجاع كميات ${affectedSummary.length} صنف بنجاح!`;
+        showToast(msg, 'success');
+
+        return {
+          success: true,
+          revertedCount: safeIds.length,
+          skippedItems: skippedItems.length > 0 ? skippedItems : undefined,
+        };
+      } catch (err: any) {
+        const errMsg = err?.message || 'حدث خطأ أثناء حذف التسويات من قاعدة البيانات السحابية';
+        showToast(errMsg, 'error');
+        return { success: false, revertedCount: 0, error: errMsg };
+      }
+    },
+    [ensureAdmin, getItemStock, showToast, refreshAuditLogs]
   );
 
   // RETURNS ACTIONS
@@ -4790,6 +4974,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const newMovement: StockMovement = {
         id: movementId,
         itemId: data.itemId,
+        itemName: item.name,
+        itemCode: item.code,
+        unitName: movementUnit,
         type: data.type,
         unitId: data.unitId,
         quantity: numQty,
@@ -4909,9 +5096,14 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const movementId = `mfg_${isOut ? 'out' : 'in'}_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 7)}`;
         const noteText = [entry.notes?.trim(), data.notes?.trim()].filter(Boolean).join(' - ');
 
+        const uName = units.find((u) => u.id === entry.unitId)?.name || 'وحدة';
+
         const mov: StockMovement = {
           id: movementId,
           itemId: entry.itemId,
+          itemName: item.name,
+          itemCode: item.code,
+          unitName: uName,
           type: data.type,
           unitId: entry.unitId,
           quantity: numQty,
@@ -5193,6 +5385,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     deleteMovement,
     adjustItemStock,
     adjustStockSilently,
+    revertAdjustments,
 
     addReturn,
     approveReturn,

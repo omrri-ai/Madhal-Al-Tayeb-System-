@@ -17,7 +17,14 @@ import {
 import { useInventory } from '../../context/InventoryContext';
 import { Item, MovementType, StockMovement } from '../../types/inventory';
 import { ItemPickerBottomSheet } from '../common/ItemPickerBottomSheet';
-import { canWithdraw } from '../../utils/stockRules';
+import { canWithdraw, signedBaseQty } from '../../utils/stockRules';
+
+const toLocalDateTimeInputValue = (dateLike?: string): string => {
+  const d = dateLike ? new Date(dateLike) : new Date();
+  const valid = isNaN(d.getTime()) ? new Date() : d;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${valid.getFullYear()}-${pad(valid.getMonth() + 1)}-${pad(valid.getDate())}T${pad(valid.getHours())}:${pad(valid.getMinutes())}`;
+};
 
 interface StockMovementModalProps {
   isOpen: boolean;
@@ -50,7 +57,7 @@ export const StockMovementModal: React.FC<StockMovementModalProps> = ({
   );
 
   const [type, setType] = useState<MovementType>(defaultType);
-  const [date, setDate] = useState<string>(new Date().toISOString().substring(0, 16));
+  const [date, setDate] = useState<string>(() => toLocalDateTimeInputValue());
   const [referenceNumber, setReferenceNumber] = useState<string>('');
   const [generalNotes, setNotes] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -65,7 +72,7 @@ export const StockMovementModal: React.FC<StockMovementModalProps> = ({
   const [editUnitId, setEditUnitId] = useState<string>('');
   const [editQuantity, setEditQuantity] = useState<string>('1');
 
-  // Initialize state when opening or switching mode
+  // Initialize state when opening or switching target movement (avoid resetting while typing!)
   useEffect(() => {
     if (!isOpen) return;
 
@@ -77,11 +84,7 @@ export const StockMovementModal: React.FC<StockMovementModalProps> = ({
       setEditItemId(editingMovement.itemId);
       setEditUnitId(editingMovement.unitId);
       setEditQuantity(editingMovement.quantity.toString());
-      setDate(
-        editingMovement.date
-          ? new Date(editingMovement.date).toISOString().substring(0, 16)
-          : new Date().toISOString().substring(0, 16)
-      );
+      setDate(toLocalDateTimeInputValue(editingMovement.date || editingMovement.createdAt));
       setReferenceNumber(editingMovement.referenceNumber || '');
       setNotes(editingMovement.notes || '');
     } else {
@@ -100,11 +103,12 @@ export const StockMovementModal: React.FC<StockMovementModalProps> = ({
         },
       ]);
 
-      setDate(new Date().toISOString().substring(0, 16));
+      setDate(toLocalDateTimeInputValue());
       setReferenceNumber('');
       setNotes('');
     }
-  }, [isOpen, editingMovement, defaultType, preselectedItemId, activeItems, items]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, editingMovement?.id, defaultType, preselectedItemId]);
 
   // Helper to get available units and conversions for an item
   const getItemUnits = (item: Item | undefined) => {
@@ -251,16 +255,35 @@ export const StockMovementModal: React.FC<StockMovementModalProps> = ({
   const editCurrentStock = editItem ? getItemStock(editItem.id) : 0;
   const editBaseUnitName = units.find((u) => u.id === editItem?.baseUnitId)?.name || 'وحدة';
 
+  const editOldSignedDelta = useMemo(
+    () => (editingMovement ? signedBaseQty(editingMovement) : 0),
+    [editingMovement]
+  );
+
+  const editNewSignedDelta = useMemo(() => {
+    if (!editingMovement) return 0;
+    return signedBaseQty({
+      type,
+      quantity: editNumQty,
+      factorApplied: editFactor,
+      baseQuantity:
+        type === 'ADJUSTMENT' && editingMovement.baseQuantity < 0
+          ? -Math.abs(editBaseQty)
+          : editBaseQty,
+    });
+  }, [editingMovement, type, editNumQty, editFactor, editBaseQty]);
+
   const editResultingStock = useMemo(() => {
     if (!editItem || !editingMovement) return 0;
-    let base = editCurrentStock;
-    if (editingMovement.type === 'IN') base -= editingMovement.baseQuantity;
-    if (editingMovement.type === 'OUT') base += editingMovement.baseQuantity;
-    if (type === 'IN') return base + editBaseQty;
-    return base - editBaseQty;
-  }, [editItem, editingMovement, editCurrentStock, type, editBaseQty]);
+    return Math.round((editCurrentStock - editOldSignedDelta + editNewSignedDelta) * 1000) / 1000;
+  }, [editItem, editingMovement, editCurrentStock, editOldSignedDelta, editNewSignedDelta]);
 
-  const isEditInsufficient = type === 'OUT' && editingMovement && editResultingStock < 0;
+  const editDeltaDiff = useMemo(
+    () => Math.round((editNewSignedDelta - editOldSignedDelta) * 1000) / 1000,
+    [editNewSignedDelta, editOldSignedDelta]
+  );
+
+  const isEditInsufficient = Boolean(editingMovement && editResultingStock < -0.0005);
 
   // Submit Handler
   const handleSubmit = async (e: React.FormEvent) => {
@@ -284,7 +307,7 @@ export const StockMovementModal: React.FC<StockMovementModalProps> = ({
       }
       if (isEditInsufficient) {
         setErrorMsg(
-          `لا يمكن إتمام عملية الخروج: الرصيد بعد التعديل سيكون سالباً (${editResultingStock} ${editBaseUnitName}).`
+          `لا يمكن حفظ التعديل: سيصبح رصيد "${editItem?.name || 'الصنف'}" سالباً (${editResultingStock} ${editBaseUnitName}) بسبب وجود حركات صرف لاحقة.`
         );
         return;
       }
@@ -510,11 +533,33 @@ export const StockMovementModal: React.FC<StockMovementModalProps> = ({
                 </div>
               </div>
 
-              <div className="text-xs text-slate-600 bg-white p-2.5 rounded-lg border border-slate-200 flex justify-between">
-                <span>الرصيد بعد التعديل:</span>
-                <span className={`font-bold font-mono ${editResultingStock < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
-                  {editResultingStock} {editBaseUnitName}
-                </span>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200 flex flex-col gap-0.5">
+                  <span className="text-[10px] text-slate-500">الكمية المسجلة سابقاً</span>
+                  <span className="font-bold font-mono text-slate-800">
+                    {editingMovement.quantity.toLocaleString('ar-SA')} {units.find((u) => u.id === editingMovement.unitId)?.name || editingMovement.unitName || editBaseUnitName}
+                  </span>
+                </div>
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200 flex flex-col gap-0.5">
+                  <span className="text-[10px] text-slate-500">فرق التعديل على المخزون</span>
+                  <span
+                    className={`font-bold font-mono ${
+                      editDeltaDiff > 0
+                        ? 'text-emerald-700'
+                        : editDeltaDiff < 0
+                        ? 'text-amber-700'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {editDeltaDiff > 0 ? `+${editDeltaDiff.toLocaleString('ar-SA')}` : editDeltaDiff.toLocaleString('ar-SA')} {editBaseUnitName}
+                  </span>
+                </div>
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200 flex flex-col gap-0.5">
+                  <span className="text-[10px] text-slate-500">الرصيد الحالي ← بعد التعديل</span>
+                  <span className={`font-bold font-mono ${editResultingStock < -0.0005 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                    {editCurrentStock.toLocaleString('ar-SA')} ← {editResultingStock.toLocaleString('ar-SA')} {editBaseUnitName}
+                  </span>
+                </div>
               </div>
             </div>
           ) : (
@@ -737,7 +782,10 @@ export const StockMovementModal: React.FC<StockMovementModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting || (!editingMovement && type === 'OUT' && !aggregatedStockValidation.isValid)}
+              disabled={
+                isSubmitting ||
+                (editingMovement ? isEditInsufficient : type === 'OUT' && !aggregatedStockValidation.isValid)
+              }
               className={`flex items-center gap-2 px-6 py-2.5 rounded-xl text-white font-bold text-sm shadow-md transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                 type === 'IN'
                   ? 'bg-emerald-600 hover:bg-emerald-700'

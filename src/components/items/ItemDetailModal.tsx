@@ -39,11 +39,22 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
 
   const currentLiveItem = items.find((i) => i.id === item.id) || item;
   const summary = getItemStockSummary(currentLiveItem.id);
-  const itemMovements = movements.filter((m) => {
-    if (m.itemId !== currentLiveItem.id) return false;
-    if (!isAdmin && m.type === 'ADJUSTMENT') return false;
-    return !isSilentMovement(m, isAdmin) || isAdmin;
-  });
+  const itemMovements = movements
+    .filter((m) => {
+      const isDirectMatch = m.itemId === currentLiveItem.id;
+      const isCompositeMatch =
+        Boolean(currentLiveItem.isComposite) &&
+        Boolean(m.notes && m.notes.includes(currentLiveItem.name));
+
+      if (!isDirectMatch && !isCompositeMatch) return false;
+      if (!isAdmin && m.type === 'ADJUSTMENT') return false;
+      return !isSilentMovement(m, isAdmin) || isAdmin;
+    })
+    .sort((a, b) => {
+      const dateA = new Date(a.date || a.createdAt || 0).getTime();
+      const dateB = new Date(b.date || b.createdAt || 0).getTime();
+      return dateB - dateA;
+    });
 
   const category = categories.find((c) => c.id === currentLiveItem.categoryId);
   const baseUnit = units.find((u) => u.id === currentLiveItem.baseUnitId);
