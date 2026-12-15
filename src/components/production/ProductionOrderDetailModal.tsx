@@ -392,7 +392,9 @@ export const ProductionOrderDetailModal: React.FC<ProductionOrderDetailModalProp
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {order.dispatches.map((disp, idx) => (
+                    {[...order.dispatches]
+                      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+                      .map((disp, idx) => (
                       <div
                         key={disp.id ? `${disp.id}_${idx}` : idx}
                         className="p-3.5 bg-slate-50 hover:bg-slate-100/70 rounded-xl border border-slate-200 flex items-center justify-between transition-colors"
@@ -433,7 +435,9 @@ export const ProductionOrderDetailModal: React.FC<ProductionOrderDetailModalProp
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {order.consumptions.map((cons, idx) => (
+                    {[...order.consumptions]
+                      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+                      .map((cons, idx) => (
                       <div
                         key={cons.id ? `${cons.id}_${idx}` : idx}
                         className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2"
@@ -483,7 +487,9 @@ export const ProductionOrderDetailModal: React.FC<ProductionOrderDetailModalProp
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {order.receipts.map((rec, idx) => {
+                    {[...order.receipts]
+                      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+                      .map((rec, idx) => {
                       const itm = items.find((i) => i.id === rec.itemId);
                       const u = units.find((un) => un.id === rec.unitId);
                       return (
@@ -529,7 +535,9 @@ export const ProductionOrderDetailModal: React.FC<ProductionOrderDetailModalProp
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {order.returns.map((ret, idx) => (
+                    {[...order.returns]
+                      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+                      .map((ret, idx) => (
                       <div
                         key={ret.id ? `${ret.id}_${idx}` : idx}
                         className="p-3.5 bg-amber-50/50 hover:bg-amber-50 rounded-xl border border-amber-200 flex items-center justify-between transition-colors"

@@ -50,7 +50,20 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
   const [customStartDate, setCustomStartDate] = useState('');
   const [customEndDate, setCustomEndDate] = useState('');
 
-  // Identify all factory operations from movements collection
+  // Helper to reliably extract timestamp for chronological sorting (newest first)
+  const getMovementTimestamp = (m: StockMovement): number => {
+    if (m.date) {
+      const t = new Date(m.date).getTime();
+      if (!isNaN(t)) return t;
+    }
+    if (m.createdAt) {
+      const t = new Date(m.createdAt).getTime();
+      if (!isNaN(t)) return t;
+    }
+    return 0;
+  };
+
+  // Identify all factory operations from movements collection (sorted newest first)
   const factoryMovements = useMemo(() => {
     const list = movements.filter((m) => {
       if (!m) return false;
@@ -72,10 +85,16 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
         (item?.isProductionItem && (m.type === 'IN' || m.type === 'OUT'))
       );
     });
-    return deduplicateById(list);
+    return deduplicateById(list).sort((a, b) => {
+      const diff = getMovementTimestamp(b) - getMovementTimestamp(a);
+      if (diff !== 0) return diff;
+      const createdA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const createdB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      return createdB - createdA;
+    });
   }, [movements, items]);
 
-  // Filtered movements based on search and Riyadh standardized date ranges
+  // Filtered movements based on search and Riyadh standardized date ranges (sorted newest first)
   const filteredMovements = useMemo(() => {
     const activeRange = computeReportDateRange(
       periodFilter === 'TODAY'
@@ -95,7 +114,7 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
       customEndDate
     );
 
-    return factoryMovements.filter((m) => {
+    const list = factoryMovements.filter((m) => {
       const details = resolveMovementItemDetails(m, items, units, categories);
       const q = searchQuery.toLowerCase().trim();
 
@@ -120,6 +139,14 @@ export const ProductionView: React.FC<ProductionViewProps> = () => {
       const matchesPeriod = isRecordInDateRange(m.date, activeRange);
 
       return matchesSearch && matchesType && matchesPeriod;
+    });
+
+    return list.sort((a, b) => {
+      const diff = getMovementTimestamp(b) - getMovementTimestamp(a);
+      if (diff !== 0) return diff;
+      const createdA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const createdB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      return createdB - createdA;
     });
   }, [factoryMovements, items, units, categories, searchQuery, typeFilter, periodFilter, customStartDate, customEndDate]);
 

@@ -740,7 +740,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [refreshAuditLogs, refreshCloudBackups, showToast]);
 
-  // Sync to Storage (Dual: Local Cache + Cloud Firestore)
+  // Sync to Storage (Local Cache Only for instant speed, with scheduled daily midnight cloud sync at 12:00 AM Riyadh time)
   const persistChanges = useCallback(
     async (
       newUnits: Unit[] = unitsRef.current,
@@ -773,31 +773,67 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         productionOrders: newProductionOrders,
       };
 
-      // 1. Immediately write to local storage & IndexedDB cache for instant offline persistence across page reloads
+      // 1. Instantly write to local storage & IndexedDB cache for lightning-fast local performance
       try {
         await StorageService.saveAll(fullData);
+        setCloudSyncStatus('offline'); // indicates local-first mode
       } catch (storageErr) {
         console.warn('StorageService.saveAll error in persistChanges:', storageErr);
       }
-
-      // 2. Persistent Cloud Firestore sync (Authoritative cloud-first write)
-      setCloudSyncStatus('syncing');
-      try {
-        await FirestoreStorage.syncAllToFirestore(fullData);
-        setCloudSyncStatus('synced');
-        setHasUnsyncedOfflineData(false);
-        setUnsyncedOfflineCount(0);
-        await refreshAuditLogs();
-        await refreshCloudBackups();
-      } catch (err: any) {
-        console.error('Cloud Firestore sync error:', err);
-        setCloudSyncStatus('error');
-        const errMsg = err?.message || 'فشل حفظ وتحديث البيانات في سحابة Firestore. يرجى التحقق من الاتصال والصلاحيات.';
-        console.warn(errMsg);
-      }
     },
-    [refreshAuditLogs, refreshCloudBackups]
+    []
   );
+
+  // Scheduled Daily Midnight Cloud Sync (12:00 AM Riyadh time)
+  useEffect(() => {
+    const checkAndSyncMidnight = async () => {
+      try {
+        const now = new Date();
+        // Convert to Riyadh time
+        const riyadhTimeStr = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Riyadh',
+          hour: 'numeric',
+          minute: 'numeric',
+          hour12: false,
+        }).format(now);
+
+        const [hStr, mStr] = riyadhTimeStr.split(':');
+        const hour = parseInt(hStr, 10);
+        const minute = parseInt(mStr, 10);
+
+        // If it's 12:00 AM (00:00) in Riyadh time, perform cloud sync once per day
+        if (hour === 0 && minute === 0) {
+          const lastSyncDate = localStorage.getItem('makhzouni_last_midnight_sync');
+          const todayDateStr = now.toISOString().substring(0, 10);
+
+          if (lastSyncDate !== todayDateStr) {
+            localStorage.setItem('makhzouni_last_midnight_sync', todayDateStr);
+            console.info('[Midnight Sync] Executing scheduled 12:00 AM cloud sync...');
+            setCloudSyncStatus('syncing');
+            const fullData = {
+              units: unitsRef.current,
+              categories: categoriesRef.current,
+              items: itemsRef.current,
+              movements: movementsRef.current,
+              branches: branchesRef.current,
+              returns: returnsRef.current,
+              damagedRecords: damagedRecordsRef.current,
+              productionOrders: productionOrdersRef.current,
+            };
+            await FirestoreStorage.syncAllToFirestore(fullData);
+            setCloudSyncStatus('synced');
+            showToast('تمت مزامنة وحفظ النسخة اليومية في السحابة بنجاح (الساعة 12 منتصف الليل)', 'success');
+          }
+        }
+      } catch (e) {
+        console.warn('[Midnight Sync Error]:', e);
+      }
+    };
+
+    // Check every 30 seconds
+    const intervalId = setInterval(checkAndSyncMidnight, 30000);
+    return () => clearInterval(intervalId);
+  }, [showToast]);
 
   // Online / Offline Listeners & Auto-Sync
   useEffect(() => {
